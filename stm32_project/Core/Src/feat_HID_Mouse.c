@@ -5,6 +5,8 @@
 #define JOYSTICK_DEADZONE     150
 #define MOUSE_MAX_SPEED       10
 #define RIGHT_CLICK_HOLD_MS   350
+#define QUADRATIC_SCALE_Q15   32768
+#define SUBPIXEL_SCALE        1000
 
 extern uint16_t ADC_Val[2];
 
@@ -14,22 +16,43 @@ static uint32_t btn_press_tick = 0;
 static uint8_t btn_was_pressed = 0;
 static uint8_t is_dragging = 0;
 static uint8_t right_click_pulse = 0;
+static int32_t mouse_x_accumulator_milli_px = 0;
+static int32_t mouse_y_accumulator_milli_px = 0;
 
-static long map(long x, long in_min, long in_max, long out_min, long out_max)
+static int8_t get_axis_movement(uint16_t adc_value, int32_t *accumulator_milli_px)
 {
-  return (x - in_min) * (out_max - out_min) / (in_max - in_min) + out_min;
+  int32_t delta = (int32_t)adc_value - JOYSTICK_CENTER;
+  if (delta > -JOYSTICK_DEADZONE && delta < JOYSTICK_DEADZONE)
+  {
+    *accumulator_milli_px = 0;
+    return 0;
+  }
+
+  int32_t max_delta = (delta < 0 ? JOYSTICK_CENTER : 4095 - JOYSTICK_CENTER)
+                      - JOYSTICK_DEADZONE;
+  int32_t magnitude = (delta < 0 ? -delta : delta) - JOYSTICK_DEADZONE;
+  int32_t normalized_q15 = magnitude * QUADRATIC_SCALE_Q15 / max_delta;
+  int32_t curve_q15 = normalized_q15 * normalized_q15 / QUADRATIC_SCALE_Q15;
+  int32_t movement_milli_px = curve_q15 * MOUSE_MAX_SPEED * SUBPIXEL_SCALE
+                              / QUADRATIC_SCALE_Q15;
+
+  if (delta < 0)
+  {
+    movement_milli_px = -movement_milli_px;
+  }
+
+  *accumulator_milli_px += movement_milli_px;
+  int32_t movement_px = *accumulator_milli_px / SUBPIXEL_SCALE;
+  *accumulator_milli_px -= movement_px * SUBPIXEL_SCALE;
+
+  return (int8_t)movement_px;
 }
 
 void Get_Mouse_Action(void)
 {
   // 1. Đọc tọa độ X, Y kèm bộ lọc vùng chết (Deadzone)
-  int16_t dx = (int16_t)ADC_Val[0] - JOYSTICK_CENTER;
-  int16_t dy = (int16_t)ADC_Val[1] - JOYSTICK_CENTER;
-
-  int8_t move_x = (dx > -JOYSTICK_DEADZONE && dx < JOYSTICK_DEADZONE) ? 0
-                  : (int8_t)map(ADC_Val[0], 0, 4095, -MOUSE_MAX_SPEED, MOUSE_MAX_SPEED);
-  int8_t move_y = (dy > -JOYSTICK_DEADZONE && dy < JOYSTICK_DEADZONE) ? 0
-                  : (int8_t)map(ADC_Val[1], 0, 4095, -MOUSE_MAX_SPEED, MOUSE_MAX_SPEED);
+  int8_t move_x = get_axis_movement(ADC_Val[0], &mouse_x_accumulator_milli_px);
+  int8_t move_y = get_axis_movement(ADC_Val[1], &mouse_y_accumulator_milli_px);
 
   mouse_report[1] = (uint8_t)move_x;
   mouse_report[2] = (uint8_t)move_y;
