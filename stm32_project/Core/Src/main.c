@@ -25,6 +25,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "usbd_hid.h"
+#include "feat_HID_Mouse.h"
 
 /* USER CODE END Includes */
 
@@ -46,7 +48,9 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
+extern USBD_HandleTypeDef hUsbDeviceFS;
 
+uint16_t ADC_Val[2] = {2048, 2048}; // [0]: PA0 (X), [1]: PA1 (Y)
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -93,6 +97,8 @@ int main(void)
   MX_ADC1_Init();
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
+  HAL_ADCEx_Calibration_Start(&hadc1);
+  HAL_ADC_Start_DMA(&hadc1, (uint32_t *)ADC_Val, 2);
 
   /* USER CODE END 2 */
 
@@ -100,6 +106,9 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    Get_Mouse_Action();
+    USBD_HID_SendReport(&hUsbDeviceFS, mouse_report, 4);
+    HAL_Delay(10);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
