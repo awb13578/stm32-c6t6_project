@@ -1,0 +1,53 @@
+# ===== MUST stay tracked (do NOT ignore) =====
+# *.ioc, *.ld, startup_*.s, Core/, Drivers/, Middlewares/,
+# .project, .cproject, CMakeLists.txt, CMakePresets.json
+
+# ===== Build output (CubeIDE: Debug/ Release/, CMake: build/) =====
+Debug/
+Release/
+build/
+cmake-build-*/
+out/
+
+# ===== Compiler / linker artifacts =====
+*.o
+*.obj
+*.d
+*.su
+*.cyclo
+*.a
+*.elf
+*.bin
+*.hex
+*.srec
+*.map
+*.list
+*.lst
+*.log
+
+# ===== STM32CubeIDE / Eclipse =====
+.metadata/
+.settings/
+*.launch
+RemoteSystemsTempFiles/
+
+# ===== VS Code =====
+.vscode/
+# To share some files instead, replace the line above with:
+#   .vscode/*
+#   !.vscode/launch.json
+#   !.vscode/tasks.json
+.cache/
+compile_commands.json
+
+# ===== PlatformIO (only if used) =====
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# ===== OS / editor junk =====
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
