@@ -23,6 +23,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "st7735_mini.h"
+#include "aquarium.h"
 
 /* USER CODE END Includes */
 
@@ -44,6 +46,8 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
+static uint32_t lastFoodButtonTick;
+static uint8_t foodButtonAccepted;
 
 /* USER CODE END PV */
 
@@ -89,6 +93,9 @@ int main(void)
   MX_GPIO_Init();
   MX_SPI1_Init();
   /* USER CODE BEGIN 2 */
+  ST7735_Init(&hspi1);
+  ST7735_FillScreen(COLOR_BLACK);
+  Aquarium_Init();
 
   /* USER CODE END 2 */
 
@@ -99,6 +106,8 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    Aquarium_Update();
+    Aquarium_Render();
   }
   /* USER CODE END 3 */
 }
@@ -143,6 +152,22 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  uint32_t now;
+
+  if (GPIO_Pin == GPIO_PIN_1)
+  {
+    now = HAL_GetTick();
+    if ((foodButtonAccepted == 0U) ||
+        ((uint32_t)(now - lastFoodButtonTick) >= 300U))
+    {
+      lastFoodButtonTick = now;
+      foodButtonAccepted = 1U;
+      Aquarium_DropFood();
+    }
+  }
+}
 
 /* USER CODE END 4 */
 
