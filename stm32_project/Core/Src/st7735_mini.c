@@ -1,0 +1,247 @@
+#include "st7735_mini.h"
+#include "main.h"
+
+#define ST7735_SPI_TIMEOUT  100U
+
+#define ST7735_SWRESET      0x01U
+#define ST7735_SLPOUT       0x11U
+#define ST7735_NORON        0x13U
+#define ST7735_INVOFF       0x20U
+#define ST7735_DISPON       0x29U
+#define ST7735_CASET        0x2AU
+#define ST7735_RASET        0x2BU
+#define ST7735_RAMWR        0x2CU
+#define ST7735_MADCTL       0x36U
+#define ST7735_COLMOD       0x3AU
+#define ST7735_FRMCTR1      0xB1U
+#define ST7735_FRMCTR2      0xB2U
+#define ST7735_FRMCTR3      0xB3U
+#define ST7735_INVCTR       0xB4U
+#define ST7735_PWCTR1       0xC0U
+#define ST7735_PWCTR2       0xC1U
+#define ST7735_PWCTR3       0xC2U
+#define ST7735_PWCTR4       0xC3U
+#define ST7735_PWCTR5       0xC4U
+#define ST7735_VMCTR1       0xC5U
+#define ST7735_GMCTRP1      0xE0U
+#define ST7735_GMCTRN1      0xE1U
+
+static SPI_HandleTypeDef *st7735Spi;
+
+static void ST7735_WriteByte(uint8_t value)
+{
+    if ((st7735Spi == NULL) ||
+        (HAL_SPI_Transmit(st7735Spi, &value, 1U,
+                          ST7735_SPI_TIMEOUT) != HAL_OK))
+    {
+        Error_Handler();
+    }
+}
+
+static void ST7735_WriteData(const uint8_t *data, uint16_t size)
+{
+    if ((st7735Spi == NULL) ||
+        (HAL_SPI_Transmit(st7735Spi, (uint8_t *)data, size,
+                          ST7735_SPI_TIMEOUT) != HAL_OK))
+    {
+        Error_Handler();
+    }
+}
+
+static void ST7735_WriteCommand(uint8_t command)
+{
+    HAL_GPIO_WritePin(TFT_CS_GPIO_Port, TFT_CS_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(TFT_DC_GPIO_Port, TFT_DC_Pin, GPIO_PIN_RESET);
+    ST7735_WriteByte(command);
+    HAL_GPIO_WritePin(TFT_CS_GPIO_Port, TFT_CS_Pin, GPIO_PIN_SET);
+}
+
+static void ST7735_WriteDataBlock(const uint8_t *data, uint16_t size)
+{
+    HAL_GPIO_WritePin(TFT_CS_GPIO_Port, TFT_CS_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(TFT_DC_GPIO_Port, TFT_DC_Pin, GPIO_PIN_SET);
+    ST7735_WriteData(data, size);
+    HAL_GPIO_WritePin(TFT_CS_GPIO_Port, TFT_CS_Pin, GPIO_PIN_SET);
+}
+
+static void ST7735_SetAddressWindow(uint16_t x, uint16_t y,
+                                    uint16_t width, uint16_t height)
+{
+    uint8_t address[4];
+    uint16_t xEnd = (uint16_t)(x + width - 1U);
+    uint16_t yEnd = (uint16_t)(y + height - 1U);
+
+    address[0] = (uint8_t)(x >> 8);
+    address[1] = (uint8_t)x;
+    address[2] = (uint8_t)(xEnd >> 8);
+    address[3] = (uint8_t)xEnd;
+    ST7735_WriteCommand(ST7735_CASET);
+    ST7735_WriteDataBlock(address, sizeof(address));
+
+    address[0] = (uint8_t)(y >> 8);
+    address[1] = (uint8_t)y;
+    address[2] = (uint8_t)(yEnd >> 8);
+    address[3] = (uint8_t)yEnd;
+    ST7735_WriteCommand(ST7735_RASET);
+    ST7735_WriteDataBlock(address, sizeof(address));
+}
+
+static void ST7735_BeginPixelWrite(void)
+{
+    HAL_GPIO_WritePin(TFT_CS_GPIO_Port, TFT_CS_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(TFT_DC_GPIO_Port, TFT_DC_Pin, GPIO_PIN_RESET);
+    ST7735_WriteByte(ST7735_RAMWR);
+    HAL_GPIO_WritePin(TFT_DC_GPIO_Port, TFT_DC_Pin, GPIO_PIN_SET);
+}
+
+static void ST7735_EndPixelWrite(void)
+{
+    HAL_GPIO_WritePin(TFT_CS_GPIO_Port, TFT_CS_Pin, GPIO_PIN_SET);
+}
+
+static void ST7735_WriteRegister(uint8_t command, const uint8_t *data,
+                                 uint16_t size)
+{
+    ST7735_WriteCommand(command);
+    if (size != 0U)
+    {
+        ST7735_WriteDataBlock(data, size);
+    }
+}
+
+void ST7735_Init(SPI_HandleTypeDef *hspi)
+{
+    static const uint8_t frameRate1[] = {0x01U, 0x2CU, 0x2DU};
+    static const uint8_t frameRate2[] = {0x01U, 0x2CU, 0x2DU};
+    static const uint8_t frameRate3[] = {
+        0x01U, 0x2CU, 0x2DU, 0x01U, 0x2CU, 0x2DU
+    };
+    static const uint8_t power1[] = {0xA2U, 0x02U, 0x84U};
+    static const uint8_t power2[] = {0xC5U};
+    static const uint8_t power3[] = {0x0AU, 0x00U};
+    static const uint8_t power4[] = {0x8AU, 0x2AU};
+    static const uint8_t power5[] = {0x8AU, 0xEEU};
+    static const uint8_t vcom[] = {0x0EU};
+    static const uint8_t pixelFormat[] = {0x05U};
+    static const uint8_t memoryAccess[] = {0xA0U};
+    static const uint8_t inversion[] = {0x07U};
+    static const uint8_t positiveGamma[] = {
+        0x02U, 0x1CU, 0x07U, 0x12U, 0x37U, 0x32U, 0x29U, 0x2DU,
+        0x29U, 0x25U, 0x2BU, 0x39U, 0x00U, 0x01U, 0x03U, 0x10U
+    };
+    static const uint8_t negativeGamma[] = {
+        0x03U, 0x1DU, 0x07U, 0x06U, 0x2EU, 0x2CU, 0x29U, 0x2DU,
+        0x2EU, 0x2EU, 0x37U, 0x3FU, 0x00U, 0x00U, 0x02U, 0x10U
+    };
+
+    if (hspi == NULL)
+    {
+        Error_Handler();
+        return;
+    }
+    st7735Spi = hspi;
+
+    HAL_GPIO_WritePin(TFT_CS_GPIO_Port, TFT_CS_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(TFT_DC_GPIO_Port, TFT_DC_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(TFT_RES_GPIO_Port, TFT_RES_Pin, GPIO_PIN_SET);
+    HAL_Delay(5U);
+    HAL_GPIO_WritePin(TFT_RES_GPIO_Port, TFT_RES_Pin, GPIO_PIN_RESET);
+    HAL_Delay(20U);
+    HAL_GPIO_WritePin(TFT_RES_GPIO_Port, TFT_RES_Pin, GPIO_PIN_SET);
+    HAL_Delay(120U);
+
+    ST7735_WriteCommand(ST7735_SWRESET);
+    HAL_Delay(150U);
+    ST7735_WriteCommand(ST7735_SLPOUT);
+    HAL_Delay(120U);
+
+    ST7735_WriteRegister(ST7735_FRMCTR1, frameRate1, sizeof(frameRate1));
+    ST7735_WriteRegister(ST7735_FRMCTR2, frameRate2, sizeof(frameRate2));
+    ST7735_WriteRegister(ST7735_FRMCTR3, frameRate3, sizeof(frameRate3));
+    ST7735_WriteRegister(ST7735_INVCTR, inversion, sizeof(inversion));
+    ST7735_WriteRegister(ST7735_PWCTR1, power1, sizeof(power1));
+    ST7735_WriteRegister(ST7735_PWCTR2, power2, sizeof(power2));
+    ST7735_WriteRegister(ST7735_PWCTR3, power3, sizeof(power3));
+    ST7735_WriteRegister(ST7735_PWCTR4, power4, sizeof(power4));
+    ST7735_WriteRegister(ST7735_PWCTR5, power5, sizeof(power5));
+    ST7735_WriteRegister(ST7735_VMCTR1, vcom, sizeof(vcom));
+    ST7735_WriteCommand(ST7735_INVOFF);
+    ST7735_WriteRegister(ST7735_MADCTL, memoryAccess,
+                         sizeof(memoryAccess));
+    ST7735_WriteRegister(ST7735_COLMOD, pixelFormat, sizeof(pixelFormat));
+    ST7735_WriteRegister(ST7735_GMCTRP1, positiveGamma,
+                         sizeof(positiveGamma));
+    ST7735_WriteRegister(ST7735_GMCTRN1, negativeGamma,
+                         sizeof(negativeGamma));
+    ST7735_WriteCommand(ST7735_NORON);
+    HAL_Delay(10U);
+    ST7735_WriteCommand(ST7735_DISPON);
+    HAL_Delay(120U);
+}
+
+void ST7735_FillScreen(uint16_t color)
+{
+    uint8_t row[2U * TFT_WIDTH];
+    uint16_t x;
+    uint16_t y;
+    uint8_t highByte = (uint8_t)(color >> 8);
+    uint8_t lowByte = (uint8_t)color;
+
+    if (st7735Spi == NULL)
+    {
+        Error_Handler();
+        return;
+    }
+
+    for (x = 0U; x < TFT_WIDTH; ++x)
+    {
+        row[2U * x] = highByte;
+        row[(2U * x) + 1U] = lowByte;
+    }
+
+    ST7735_SetAddressWindow(0U, 0U, TFT_WIDTH, TFT_HEIGHT);
+    ST7735_BeginPixelWrite();
+    for (y = 0U; y < TFT_HEIGHT; ++y)
+    {
+        ST7735_WriteData(row, sizeof(row));
+    }
+    ST7735_EndPixelWrite();
+}
+
+void ST7735_DrawPixel(uint16_t x, uint16_t y, uint16_t color)
+{
+    uint8_t pixel[2];
+
+    if ((x >= TFT_WIDTH) || (y >= TFT_HEIGHT))
+    {
+        return;
+    }
+    if (st7735Spi == NULL)
+    {
+        Error_Handler();
+        return;
+    }
+
+    pixel[0] = (uint8_t)(color >> 8);
+    pixel[1] = (uint8_t)color;
+    ST7735_SetAddressWindow(x, y, 1U, 1U);
+    ST7735_BeginPixelWrite();
+    ST7735_WriteData(pixel, sizeof(pixel));
+    ST7735_EndPixelWrite();
+}
+
+void ST7735_BeginWindow(uint16_t x, uint16_t y, uint16_t width, uint16_t height)
+{
+    ST7735_SetAddressWindow(x, y, width, height);
+    ST7735_BeginPixelWrite();
+}
+
+void ST7735_WriteLine(const uint8_t *data, uint16_t size)
+{
+    ST7735_WriteData(data, size);
+}
+
+void ST7735_EndWindow(void)
+{
+    ST7735_EndPixelWrite();
+}
