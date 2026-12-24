@@ -1,3 +1,6 @@
+/* file nay gui tung byte pixel: luon toi uu, ke ca khi build Debug (-O0) */
+#pragma GCC optimize ("O2")
+
 #include "st7735_mini.h"
 #include "main.h"
 
@@ -28,6 +31,12 @@
 
 static SPI_HandleTypeDef *st7735Spi;
 
+/* Man chay che do 12 bit: 2 diem anh = 3 byte. Diem le cuoi dong duoc giu lai
+ * de ghep voi diem dau cua dong sau trong cung cua so */
+static uint8_t packBuf[(TFT_WIDTH * 3U) / 2U + 3U];
+static uint16_t heldPixel;
+static uint8_t hasHeld;
+
 static void ST7735_WriteByte(uint8_t value)
 {
     if ((st7735Spi == NULL) ||
@@ -46,6 +55,24 @@ static void ST7735_WriteData(const uint8_t *data, uint16_t size)
     {
         Error_Handler();
     }
+}
+
+/* Gui khoi pixel bang cach ghi thang thanh ghi: bo phan kiem tra va dem timeout
+ * cua HAL o moi byte. Van cho gui xong roi moi tra ve */
+static void ST7735_SendPixels(const uint8_t *data, uint16_t size)
+{
+    SPI_TypeDef *spi = st7735Spi->Instance;
+    const uint8_t *end = data + size;
+
+    if ((spi->CR1 & SPI_CR1_SPE) == 0U) { __HAL_SPI_ENABLE(st7735Spi); }
+    while (data < end)
+    {
+        while ((spi->SR & SPI_SR_TXE) == 0U) { }
+        spi->DR = *data++;
+    }
+    while ((spi->SR & SPI_SR_TXE) == 0U) { }
+    while ((spi->SR & SPI_SR_BSY) != 0U) { }        /* byte cuoi ra het day */
+    __HAL_SPI_CLEAR_OVRFLAG(st7735Spi);             /* khong doc MISO nen phai xoa */
 }
 
 static void ST7735_WriteCommand(uint8_t command)
@@ -122,7 +149,7 @@ void ST7735_Init(SPI_HandleTypeDef *hspi)
     static const uint8_t power4[] = {0x8AU, 0x2AU};
     static const uint8_t power5[] = {0x8AU, 0xEEU};
     static const uint8_t vcom[] = {0x0EU};
-    static const uint8_t pixelFormat[] = {0x05U};
+    static const uint8_t pixelFormat[] = {0x03U};       /* 12 bit/diem */
     static const uint8_t memoryAccess[] = {0xA0U};
     static const uint8_t inversion[] = {0x07U};
     static const uint8_t positiveGamma[] = {
@@ -210,13 +237,12 @@ void ST7735_FillScreen(uint16_t color)
         row[(2U * x) + 1U] = lowByte;
     }
 
-    ST7735_SetAddressWindow(0U, 0U, TFT_WIDTH, TFT_HEIGHT);
-    ST7735_BeginPixelWrite();
+    ST7735_BeginWindow(0U, 0U, TFT_WIDTH, TFT_HEIGHT);
     for (y = 0U; y < TFT_HEIGHT; ++y)
     {
-        ST7735_WriteData(row, sizeof(row));
+        ST7735_WriteLine(row, sizeof(row));
     }
-    ST7735_EndPixelWrite();
+    ST7735_EndWindow();
 }
 
 void ST7735_DrawPixel(uint16_t x, uint16_t y, uint16_t color)
@@ -235,24 +261,71 @@ void ST7735_DrawPixel(uint16_t x, uint16_t y, uint16_t color)
 
     pixel[0] = (uint8_t)(color >> 8);
     pixel[1] = (uint8_t)color;
-    ST7735_SetAddressWindow(x, y, 1U, 1U);
-    ST7735_BeginPixelWrite();
-    ST7735_WriteData(pixel, sizeof(pixel));
-    ST7735_EndPixelWrite();
+    ST7735_BeginWindow(x, y, 1U, 1U);
+    ST7735_WriteLine(pixel, sizeof(pixel));
+    ST7735_EndWindow();
 }
 
 void ST7735_BeginWindow(uint16_t x, uint16_t y, uint16_t width, uint16_t height)
 {
     ST7735_SetAddressWindow(x, y, width, height);
     ST7735_BeginPixelWrite();
+    hasHeld = 0U;
 }
 
+/* RGB565 (byte cao truoc) -> RGB444 */
+static uint16_t ST7735_To444(const uint8_t *p)
+{
+    uint16_t c = (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+
+    return (uint16_t)(((c >> 4) & 0x0F00U) | ((c >> 3) & 0x00F0U) | ((c >> 1) & 0x000FU));
+}
+
+static uint8_t *ST7735_Pack(uint8_t *out, uint16_t a, uint16_t b)
+{
+    *out++ = (uint8_t)(a >> 4);
+    *out++ = (uint8_t)((a << 4) | (b >> 8));
+    *out++ = (uint8_t)b;
+    return out;
+}
+
+/* data: toi da 1 dong RGB565, size tinh theo byte */
 void ST7735_WriteLine(const uint8_t *data, uint16_t size)
 {
-    ST7735_WriteData(data, size);
+    const uint8_t *end = data + size;
+    uint8_t *out = packBuf;
+
+    if ((hasHeld != 0U) && (data < end))
+    {
+        out = ST7735_Pack(out, heldPixel, ST7735_To444(data));
+        data += 2;
+        hasHeld = 0U;
+    }
+    for (; (end - data) >= 4; data += 4)
+    {
+        out = ST7735_Pack(out, ST7735_To444(data), ST7735_To444(data + 2));
+    }
+    if (data < end)
+    {
+        heldPixel = ST7735_To444(data);
+        hasHeld = 1U;
+    }
+    if (out != packBuf)
+    {
+        ST7735_SendPixels(packBuf, (uint16_t)(out - packBuf));
+    }
 }
 
 void ST7735_EndWindow(void)
 {
+    if (hasHeld != 0U)                      /* con 1 diem le: 12 bit + 4 bit dem */
+    {
+        uint8_t tail[2];
+
+        tail[0] = (uint8_t)(heldPixel >> 4);
+        tail[1] = (uint8_t)(heldPixel << 4);
+        ST7735_SendPixels(tail, sizeof(tail));
+        hasHeld = 0U;
+    }
     ST7735_EndPixelWrite();
 }

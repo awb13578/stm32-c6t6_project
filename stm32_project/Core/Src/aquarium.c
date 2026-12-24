@@ -5,6 +5,7 @@
 #include "main.h"
 #include "st7735_mini.h"
 #include <stddef.h>
+#include <string.h>
 
 #define TICK_MS        50U
 #define MAX_FOOD       20U          /* day be thi moi moi thay hat cu nhat */
@@ -1469,8 +1470,13 @@ static uint16_t Water(int16_t y)
 /* Lop nen cua 1 dong: nuoc o tren; cat co vien sang va hat lam tam */
 static void DrawBackground(uint8_t *line, int16_t x0, int16_t x1, int16_t y)
 {
-    uint16_t water = Water(y);
     int16_t x;
+#if (WATER_TOP == 0UL) && (WATER_BOT == 0UL)
+    /* nuoc den tuyen: xoa ca dong mot lan, chi dong co cat moi tinh tung diem */
+    memset(line, 0, 2U * (size_t)(x1 - x0));
+    if (y < 108) { return; }
+#endif
+    uint16_t water = Water(y);
     /* hat cat: (x*7 + y*13 + x*y) % 19, cong don theo cot thay vi chia */
     uint16_t dot = (uint16_t)((x0 * 7 + y * 13 + x0 * y) % 19);
     uint16_t step = (uint16_t)((7 + y) % 19);
@@ -1599,19 +1605,33 @@ static void DrawTiltedRow(uint8_t *line, const Object *o, int16_t x0, int16_t x1
     u = (xa - cx) * c + dy * sn + 128;              /* toa do 8.8, cong dan theo cot */
     v = -(xa - cx) * sn + dy * c + 128;
 
-    for (x = xa; x < xb; ++x, u += c, v -= sn)
-    {
-        int16_t col = (int16_t)((u >> 8) + o->w / 2);
-        int16_t r, src;
+    /* giu moi gia tri dung trong vong lap o bien cuc bo: ghi qua con tro byte
+     * khien trinh bien dich phai doc lai o->..., s->... sau tung diem anh */
+    const uint8_t *bits = s->bits;
+    int32_t stride = (s->w + 7) / 8;
+    int32_t h = o->h;
+    uint32_t widthQ = (uint32_t)o->w << 8;
+    uint16_t body = o->color;
+    uint8_t *p = &line[2 * (xa - x0)];
 
-        if ((col < 0) || (col >= o->w)) { continue; }
-        r = (int16_t)((v >> 8) + o->h / 2 - fishOff[col]);
-        if ((r < 0) || (r >= o->h)) { continue; }
-        r = (int16_t)((r * scaleY) >> 16);
-        src = fishSrc[col];
-        if ((s->bits[r * ((s->w + 7) / 8) + src / 8] & (0x80U >> (src % 8))) != 0U)
+    u += (int32_t)(o->w / 2) << 8;                  /* goc ve mep trai khung ca */
+    v += (int32_t)(o->h / 2) << 8;
+
+    for (x = xa; x < xb; ++x, u += c, v -= sn, p += 2)
+    {
+        if ((uint32_t)u >= widthQ) { continue; }    /* gom ca truong hop am */
+
+        int32_t col = u >> 8;
+        int32_t r = (v >> 8) - fishOff[col];
+        if ((uint32_t)r >= (uint32_t)h) { continue; }
+
+        r = (r * scaleY) >> 16;
+        int32_t src = fishSrc[col];
+        if ((bits[r * stride + (src >> 3)] & (0x80U >> (src & 7))) != 0U)
         {
-            SetPixel(line, (int16_t)(x - x0), FishColor(src, r, o->color));
+            uint16_t color = FishColor((int16_t)src, (int16_t)r, body);
+            p[0] = (uint8_t)(color >> 8);
+            p[1] = (uint8_t)color;
         }
     }
 }
@@ -1680,6 +1700,41 @@ static void DrawBursts(uint8_t *line, int16_t x0, int16_t x1, int16_t y)
     }
 }
 
+/* 1 dong cua ca chinh nam ngang. Khi phong to, nhieu cot man hinh cung lay 1 cot
+ * anh (cung do lech song) nen chi tinh 1 lan roi to ca doan */
+static void DrawFishRow(uint8_t *line, const Object *o, int16_t x0, int16_t x1, int16_t row)
+{
+    const Sprite *s = o->sprite;
+    int32_t scaleY = (((int32_t)s->h << 16) + o->h - 1) / o->h;    /* thay cho chia */
+    int16_t col = (int16_t)(x0 - o->x);
+    int16_t last = (int16_t)(x1 - o->x);
+    int16_t end;
+
+    if (col < 0) { col = 0; }
+    if (last > o->w) { last = o->w; }
+
+    for (; col < last; col = end)
+    {
+        uint8_t src = fishSrc[col];
+        int16_t r = (int16_t)(row - fishOff[col]);
+
+        end = (int16_t)(col + 1);
+        while ((end < last) && (fishSrc[end] == src)) { ++end; }
+
+        if ((r < 0) || (r >= o->h)) { continue; }
+        r = (int16_t)((r * scaleY) >> 16);
+        if ((s->bits[r * ((s->w + 7) / 8) + src / 8] & (0x80U >> (src % 8))) == 0U) { continue; }
+
+        uint16_t color = FishColor(src, r, o->color);
+        uint8_t *p = &line[2 * (o->x + col - x0)];
+        uint8_t *stop = &line[2 * (o->x + end - x0)];
+        uint8_t hi = (uint8_t)(color >> 8);
+        uint8_t lo = (uint8_t)color;
+
+        while (p < stop) { *p++ = hi; *p++ = lo; }
+    }
+}
+
 /* Ghep 1 dong anh cua tat ca vat the roi moi gui: moi pixel chi ghi 1 lan */
 static void DrawRect(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
 {
@@ -1711,6 +1766,11 @@ static void DrawRect(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
             }
             row = (int16_t)(y - o->y);
             if ((row < -Margin(o)) || (row >= o->h + Margin(o))) { continue; }
+            if (i == OBJ_FISH)
+            {
+                DrawFishRow(line, o, x0, x1, row);
+                continue;
+            }
             lean = (int16_t)(o->sway * (o->h - 1 - row) / o->h);
             /* chan sua (tu dong 18 tro xuong) lac ngang +-2 px */
             if ((s == &jellySprite) && (row >= 18))
@@ -1734,13 +1794,7 @@ static void DrawRect(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
             {
                 int16_t src, r = row;
 
-                if (i == OBJ_FISH)
-                {
-                    src = fishSrc[col];
-                    r = (int16_t)(r - fishOff[col]);
-                }
-                else                            /* vat khac khong phong to */
-                {
+                {                               /* vat khac ca chinh */
                     src = (o->flip != 0U) ? (int16_t)(s->w - 1 - col) : col;
                     if ((o->wave != 0U) && (s != &jellySprite) && (s != &fernSprite))
                     {
@@ -1757,12 +1811,8 @@ static void DrawRect(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
                 {
                     uint16_t color = o->color;
 
-                    if ((s == &fishSprite) || (s == &fishChewSprite))
-                    {
-                        color = FishColor(src, r, color);
-                    }
                     /* mat trang cua ca nho: o 2x2 o dong 2-3 (con A cot 5-6, con B cot 3-4) */
-                    else if ((i >= OBJ_MINI) && (i < OBJ_MINI + MINI_FISH) && ((r == 2) || (r == 3)))
+                    if ((i >= OBJ_MINI) && (i < OBJ_MINI + MINI_FISH) && ((r == 2) || (r == 3)))
                     {
                         int16_t eye = (i == OBJ_MINI) ? 5 : 3;
                         if ((src == eye) || (src == eye + 1)) { color = COLOR_WHITE; }
