@@ -9,6 +9,8 @@
 #define TICK_MS        50U
 #define MAX_FOOD       20U          /* day be thi moi moi thay hat cu nhat */
 #define MAX_BUBBLES    6U
+#define BUBBLE_CHANCE  40U          /* moi nhip co 1/40 sinh 1 bong */
+#define BUBBLE_RISE    256          /* toc do noi: 256 = 1 px/nhip = 20 px/s */
 #define MINI_FISH      2U
 #define EATERS         (MINI_FISH + 1U)   /* 2 ca nho + ca chinh */
 #define MINI_DOT_MS    5000U        /* ca nho: toi da 1 hat '.' moi 5 s */
@@ -16,6 +18,8 @@
 #define MAX_TEXTS      3U
 #define TEXT_TICKS     20U          /* chu hien trong 1 s */
 #define TEXT_CHANCE    20U          /* % co chu khi an */
+#define MAX_BURSTS     3U           /* phao hoa khi bong bong no */
+#define BURST_TICKS    6U           /* no trong 0,3 s */
 /* ca chinh: dau "<o" trang, than theo COLOR_FISH, duoi va vay vang */
 #define COLOR_FISH_HEAD COLOR_WHITE
 #define COLOR_FISH_TAIL COLOR_YELLOW
@@ -469,8 +473,14 @@ typedef struct
     int32_t speed;
     int16_t goalX, goalY;
     uint16_t ticks;                 /* con lai truoc khi doi huong */
+    uint8_t busy;                   /* dang duoi moi / bong bong */
 } MiniFish;
 
+/* age < BURST_TICKS: dang no; = BURST_TICKS: khung cuoi chi de xoa;
+ * > BURST_TICKS: o trong */
+typedef struct { int16_t x, y; uint8_t age; } Burst;
+
+static Burst burst[MAX_BURSTS];
 static MiniFish mini[MINI_FISH];
 static Object scene[OBJ_COUNT];     /* trang thai moi   */
 static Object shown[OBJ_COUNT];     /* dang tren man    */
@@ -486,6 +496,9 @@ static int16_t jellyX, jellyGoal, crabX, crabGoal;
 static int16_t snailX;
 static int8_t snailDir;
 static int32_t foodY[MAX_FOOD], bubbleY[MAX_BUBBLES];
+static int32_t bubbleX[MAX_BUBBLES];
+static int32_t bubbleVx[MAX_BUBBLES], bubbleVy[MAX_BUBBLES];  /* bi ca keo theo */
+static uint8_t bubbleEdible[MAX_BUBBLES];   /* 0 = bong do an moi, ca khong an */
 static uint32_t foodAge[MAX_FOOD], foodSerial;  /* so cang nho, hat cang cu */
 static volatile uint8_t pendingDrops;
 static uint8_t dirty;
@@ -595,7 +608,7 @@ static void AddFood(uint8_t count)
     }
 }
 
-static void AddBubble(int16_t x, int16_t y)
+static void AddBubble(int16_t x, int16_t y, uint8_t edible)
 {
     uint8_t i;
 
@@ -604,9 +617,36 @@ static void AddBubble(int16_t x, int16_t y)
         if (scene[OBJ_BUBBLE + i].sprite == NULL)
         {
             bubbleY[i] = (int32_t)y * FP;
+            bubbleX[i] = (int32_t)x * FP;
+            bubbleVx[i] = bubbleVy[i] = 0;
+            bubbleEdible[i] = edible;
             Place((uint8_t)(OBJ_BUBBLE + i), &bubbleSprite, x, y, COLOR_BUBBLE);
             return;
         }
+    }
+}
+
+/* Bong bong no tai (x, y); het o trong thi thay qua cu nhat */
+static void StartBurst(int16_t x, int16_t y)
+{
+    uint8_t i, pick = 0U;
+
+    for (i = 1U; i < MAX_BURSTS; ++i)
+    {
+        if (burst[i].age > burst[pick].age) { pick = i; }
+    }
+    burst[pick].x = x;
+    burst[pick].y = y;
+    burst[pick].age = 0U;
+}
+
+static void MoveBursts(void)
+{
+    uint8_t i;
+
+    for (i = 0U; i < MAX_BURSTS; ++i)
+    {
+        if (burst[i].age <= BURST_TICKS) { ++burst[i].age; }
     }
 }
 
@@ -671,7 +711,7 @@ static int8_t NearestBubble(int16_t x, int16_t y, int16_t minY)
     {
         const Object *b = &scene[OBJ_BUBBLE + i];
 
-        if ((b->sprite != NULL) && (b->y >= minY))
+        if ((b->sprite != NULL) && (bubbleEdible[i] != 0U) && (b->y >= minY))
         {
             int32_t d = Abs32(b->x - x) + Abs32(b->y - y);
             if (d < best) { best = d; found = (int8_t)i; }
@@ -691,10 +731,11 @@ static void EatBubble(uint8_t who, int16_t x0, int16_t y0, int16_t x1, int16_t y
     {
         Object *b = &scene[OBJ_BUBBLE + i];
 
-        if ((b->sprite != NULL) && (b->x + 2 >= x0) && (b->x + 2 <= x1) &&
+        if ((b->sprite != NULL) && (bubbleEdible[i] != 0U) && (b->x + 2 >= x0) && (b->x + 2 <= x1) &&
             (b->y + 2 >= y0) && (b->y + 2 <= y1))
         {
             b->sprite = NULL;
+            StartBurst((int16_t)(b->x + 2), (int16_t)(b->y + 2));
             craveAt[who] = now + CRAVE_MS - 1000U + Random(2000U);
             Say(&popSprite, (int16_t)(b->x - 5), (int16_t)(b->y - 6));
             return;
@@ -1120,6 +1161,7 @@ static void MoveMiniFish(void)
             k = NearestBubble(cx, cy, 0);
             if (k >= 0) { prey = &scene[OBJ_BUBBLE + k]; }
         }
+        m->busy = (uint8_t)(prey != NULL);
         if (prey != NULL)
         {
             if (prey->x > cx + 4) { o->flip = 1U; }
@@ -1279,7 +1321,7 @@ static void CheckEating(void)
     lastBite = HAL_GetTick();
     Say((Random(2U) != 0U) ? &crunchSprite : &yumSprite,
         (int16_t)(mouthX - 8), (int16_t)(mouthY - 14));
-    AddBubble((int16_t)(mouthX - 2), (int16_t)(mouthY - 6));
+    AddBubble((int16_t)(mouthX - 2), (int16_t)(mouthY - 6), 0U);
     if (++eaten >= FOOD_PER_LEVEL)
     {
         eaten = 0U;
@@ -1591,6 +1633,53 @@ static void PrepareFish(void)
     }
 }
 
+/* O vuong size x size mau trang, chi ve phan nam trong dong y, cot [x0, x1) */
+static void DrawSpark(uint8_t *line, int16_t x0, int16_t x1, int16_t y,
+                      int16_t px, int16_t py, int16_t size)
+{
+    int16_t x;
+
+    if ((y < py) || (y >= py + size)) { return; }
+    for (x = px; x < px + size; ++x)
+    {
+        if ((x >= x0) && (x < x1)) { SetPixel(line, (int16_t)(x - x0), COLOR_WHITE); }
+    }
+}
+
+/* Phao hoa lap lanh: loe sang, 8 tia bung ra, nhap nhay roi roi xuong */
+static void DrawBursts(uint8_t *line, int16_t x0, int16_t x1, int16_t y)
+{
+    static const int8_t dirX[8] = {64, 45, 0, -45, -64, -45, 0, 45};
+    static const int8_t dirY[8] = {0, 45, 64, 45, 0, -45, -64, -45};
+    uint8_t n, k;
+
+    for (n = 0U; n < MAX_BURSTS; ++n)
+    {
+        const Burst *b = &burst[n];
+        int16_t a = b->age;
+        int16_t left = (int16_t)(BURST_TICKS - a);
+        int16_t r, fall;
+
+        if (left <= 0) { continue; }
+        /* ban kinh bung nhanh roi cham dan, toi da 6 px */
+        r = (int16_t)((12 - 10 * left * left / (int16_t)(BURST_TICKS * BURST_TICKS)) / 2);
+        fall = (int16_t)(a * a / 16);               /* roi toi da 1 px */
+
+        if (a < 2)                                  /* loe sang luc moi no */
+        {
+            DrawSpark(line, x0, x1, y, (int16_t)(b->x - 1 - a), (int16_t)(b->y - 1 - a),
+                      (int16_t)(2 + a));
+        }
+        for (k = 0U; k < 8U; ++k)
+        {
+            if ((a > 2) && (((a + k) & 1) != 0)) { continue; }      /* nhap nhay */
+            DrawSpark(line, x0, x1, y, (int16_t)(b->x + dirX[k] * r / 64),
+                      (int16_t)(b->y + dirY[k] * r / 64 + fall),
+                      1);
+        }
+    }
+}
+
 /* Ghep 1 dong anh cua tat ca vat the roi moi gui: moi pixel chi ghi 1 lan */
 static void DrawRect(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
 {
@@ -1682,6 +1771,7 @@ static void DrawRect(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
                 }
             }
         }
+        DrawBursts(line, x0, x1, y);
         ST7735_WriteLine(line, (uint16_t)(2 * (x1 - x0)));
     }
     ST7735_EndWindow();
@@ -1689,7 +1779,7 @@ static void DrawRect(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
 
 typedef struct { int16_t x0, y0, x1, y1; } Rect;
 
-static Rect rects[2 * OBJ_COUNT];
+static Rect rects[2 * OBJ_COUNT + MAX_BURSTS];
 static uint8_t rectCount;
 
 static int32_t Area(const Rect *r)
@@ -1733,6 +1823,19 @@ static void AddRect(const Object *o)
     rects[rectCount++] = n;
 }
 
+/* Vung phu het tia cua 1 qua phao hoa, ke ca luc roi xuong */
+static void AddBurstRect(const Burst *b)
+{
+    Object box = {0};
+
+    box.sprite = &bubbleSprite;             /* chi can khac NULL */
+    box.x = (int16_t)(b->x - 9);
+    box.y = (int16_t)(b->y - 9);
+    box.w = 20U;
+    box.h = 28U;
+    AddRect(&box);
+}
+
 #define BAND_ROWS  8
 
 /* Noi rong [*x0, *x1) de phu ca (cu hoac moi) tren dong y */
@@ -1767,6 +1870,55 @@ static void DrawTiltedFish(const Object *old, const Object *now)
     }
 }
 
+/* Ca boi ngang qua thi bong bong bi cuon theo huong boi */
+static void DragBubble(uint8_t i, const Object *fish, int32_t vx, int32_t vy)
+{
+    const Object *b = &scene[OBJ_BUBBLE + i];
+
+    if ((fish->sprite != NULL) &&
+        (b->x + 4 >= fish->x) && (b->x < fish->x + fish->w) &&
+        (b->y + 4 >= fish->y) && (b->y < fish->y + fish->h))
+    {
+        bubbleVx[i] = vx;
+        bubbleVy[i] = vy;
+    }
+}
+
+static void MoveBubbles(uint32_t now)
+{
+    /* ca chinh chi cuon bong khi dang boi choi, khong an */
+    uint8_t idle = (uint8_t)((squeezed == 0U) && (target < 0) && (tilt == 0U) &&
+                             ((now - lastBite) >= CHEW_MS));
+    uint8_t i, k;
+
+    for (i = 0U; i < MAX_BUBBLES; ++i)
+    {
+        Object *b = &scene[OBJ_BUBBLE + i];
+        int16_t floor;
+
+        if (b->sprite == NULL) { continue; }
+        if (idle != 0U) { DragBubble(i, &scene[OBJ_FISH], fishVx, fishVy); }
+        for (k = 0U; k < MINI_FISH; ++k)
+        {
+            if (mini[k].busy == 0U) { DragBubble(i, &scene[OBJ_MINI + k], mini[k].vx, mini[k].vy); }
+        }
+
+        bubbleX[i] += bubbleVx[i];
+        bubbleY[i] += bubbleVy[i] - BUBBLE_RISE;
+        bubbleVx[i] = bubbleVx[i] * 15 / 16;        /* roi ca thi cham dan */
+        bubbleVy[i] = bubbleVy[i] * 15 / 16;
+        if (Random(12U) == 0U) { bubbleX[i] += ((int32_t)Random(3U) - 1) * FP; }
+
+        if (bubbleX[i] < 0) { bubbleX[i] = 0; }
+        if (bubbleX[i] > (int32_t)(TFT_WIDTH - 5U) * FP) { bubbleX[i] = (int32_t)(TFT_WIDTH - 5U) * FP; }
+        b->x = (int16_t)(bubbleX[i] / FP);
+        floor = (int16_t)(Ground(b->x) - 5);        /* khong bi day xuong cat */
+        if (bubbleY[i] > (int32_t)floor * FP) { bubbleY[i] = (int32_t)floor * FP; }
+        b->y = (int16_t)(bubbleY[i] / FP);
+        if (bubbleY[i] < 0) { b->sprite = NULL; }
+    }
+}
+
 void Aquarium_Init(void)
 {
     uint8_t i;
@@ -1781,6 +1933,7 @@ void Aquarium_Init(void)
         scene[i].angle = 0U;
         shown[i] = scene[i];
     }
+    for (i = 0U; i < MAX_BURSTS; ++i) { burst[i].age = BURST_TICKS + 1U; }
     Place(OBJ_ROCK, &rockSprite, 120, 82, COLOR_ROCK);
     Place(OBJ_ROCK_LINE, &rockLineSprite, 120, 82, COLOR_ROCK_LINE);
     Place(OBJ_GRASS_M, &grassMSprite, 32, 95, COLOR_GRASS);
@@ -1798,6 +1951,7 @@ void Aquarium_Init(void)
         mini[i].x = (int32_t)(20U + i * 100U) * FP;
         mini[i].y = (int32_t)(15U + i * 45U) * FP;
         mini[i].vx = mini[i].vy = 0;
+        mini[i].busy = 0U;
         MiniGoal(&mini[i]);
     }
 
@@ -1879,20 +2033,15 @@ void Aquarium_Update(void)
         }
     }
 
-    for (i = 0U; i < MAX_BUBBLES; ++i)
+    MoveBubbles(now);
+    if (Random(BUBBLE_CHANCE) == 0U)
     {
-        Object *b = &scene[OBJ_BUBBLE + i];
-        if (b->sprite != NULL)
-        {
-            bubbleY[i] -= 128;                              /* 10 px/s */
-            b->y = (int16_t)(bubbleY[i] / FP);
-            if (bubbleY[i] < 0) { b->sprite = NULL; }
-            else if (Random(12U) == 0U) { b->x = (int16_t)(b->x + (int16_t)Random(3U) - 1); }
-        }
-    }
-    if (Random(50U) == 0U)
-    {
-        AddBubble((int16_t)((Random(2U) != 0U) ? 40 : 134), 92);
+        /* chi noi len tu ngon duong xi va hai bui co */
+        static const uint8_t spotX[3] = {17U, 39U, 148U};
+        static const uint8_t spotY[3] = {74U, 92U, 78U};
+        uint32_t k = Random(3U);
+
+        AddBubble((int16_t)spotX[k], (int16_t)spotY[k], 1U);
     }
 
     /* hai bui co dung dua cham, lech nhip nhau */
@@ -1907,6 +2056,7 @@ void Aquarium_Update(void)
     scene[OBJ_FERN].wave = (uint8_t)(1U + (frame / 4U) % 16U);
 
     MoveTexts();
+    MoveBursts();
     MoveSnail();
     MoveMiniFish();
 
@@ -2003,6 +2153,11 @@ void Aquarium_Render(void)
             AddRect(n);              /* cho moi */
         }
         *o = *n;
+    }
+
+    for (i = 0U; i < MAX_BURSTS; ++i)
+    {
+        if (burst[i].age <= BURST_TICKS) { AddBurstRect(&burst[i]); }
     }
 
     for (i = 0U; i < rectCount; ++i)
