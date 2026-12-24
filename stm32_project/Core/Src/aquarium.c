@@ -22,6 +22,8 @@
 #define COLOR_MINI_A   0xFC66U      /* cam */
 #define COLOR_MINI_B   0x8714U      /* xanh bac ha */
 #define FOOD_PER_LEVEL 5U           /* an 5 hat thi lon them 1 nac */
+#define SUCK_STEP      3            /* hat bi hut: px moi nhip 50 ms */
+#define BITE_DIST      2            /* cach mieng chung nay px la nuot */
 #define CHEW_MS        900U         /* thoi gian nhai sau moi hat */
 #define SQUEEZE_MS     5000U        /* thoi gian bi ep */
 #define DIGEST_MS      8000U        /* khong an them trong 8 s thi ve co cu */
@@ -1011,41 +1013,61 @@ static void Squeeze(uint32_t now)
     }
 }
 
+/* Tien them toi da SUCK_STEP px ve phia mieng */
+static int16_t SuckStep(int16_t d)
+{
+    if (d > SUCK_STEP) { return SUCK_STEP; }
+    if (d < -SUCK_STEP) { return -SUCK_STEP; }
+    return d;
+}
+
+/* Hat gan mieng nhat trong tam bi hut bay vao; cham mieng moi nuot */
 static void CheckEating(void)
 {
     const Object *fish = &scene[OBJ_FISH];
     int16_t mouthX = (int16_t)(fish->x + ((fish->flip != 0U) ? fish->w - 2 : 1));
     int16_t mouthY = (int16_t)(fish->y + fish->h / 2);
+    int32_t best = 100000;
+    int8_t pick = -1;
+    Object *f;
     uint8_t i;
 
     if ((HAL_GetTick() - lastBite) < eatDelay[level]) { return; }   /* dang chan an */
 
     for (i = 0U; i < MAX_FOOD; ++i)
     {
-        Object *f = &scene[OBJ_FOOD + i];
+        const Object *c = &scene[OBJ_FOOD + i];
+        int32_t dx, dy;
 
-        if (f->sprite == NULL) { continue; }
-        /* chi an hat nam trong tam mieng, khong tinh cham than */
-        if ((Abs32(f->x + 1 - mouthX) > eatReach[level]) ||
-            (Abs32(f->y + 1 - mouthY) > eatReach[level])) { continue; }
+        if (c->sprite == NULL) { continue; }
+        dx = Abs32(c->x + 1 - mouthX);
+        dy = Abs32(c->y + 1 - mouthY);
+        if ((dx > eatReach[level]) || (dy > eatReach[level])) { continue; }
+        if (dx + dy < best) { best = dx + dy; pick = (int8_t)i; }
+    }
+    if (pick < 0) { return; }
 
-        f->sprite = NULL;
-        if (target == (int8_t)i) { target = -1; }
-        lastBite = HAL_GetTick();
-        Say((Random(2U) != 0U) ? &crunchSprite : &yumSprite,
-            (int16_t)(mouthX - 8), (int16_t)(mouthY - 14));
-        AddBubble((int16_t)(mouthX - 2), (int16_t)(mouthY - 6));
-        if (++eaten >= FOOD_PER_LEVEL)
+    f = &scene[OBJ_FOOD + pick];
+    f->x = (int16_t)(f->x + SuckStep((int16_t)(mouthX - f->x - 1)));
+    f->y = (int16_t)(f->y + SuckStep((int16_t)(mouthY - f->y - 1)));
+    foodY[pick] = (int32_t)f->y * FP;       /* tuot khoi tam thi roi tiep tu day */
+    if ((Abs32(f->x + 1 - mouthX) > BITE_DIST) || (Abs32(f->y + 1 - mouthY) > BITE_DIST)) { return; }
+
+    f->sprite = NULL;
+    if (target == pick) { target = -1; }
+    lastBite = HAL_GetTick();
+    Say((Random(2U) != 0U) ? &crunchSprite : &yumSprite,
+        (int16_t)(mouthX - 8), (int16_t)(mouthY - 14));
+    AddBubble((int16_t)(mouthX - 2), (int16_t)(mouthY - 6));
+    if (++eaten >= FOOD_PER_LEVEL)
+    {
+        eaten = 0U;
+        if (level + 1U >= LEVELS)
         {
-            eaten = 0U;
-            if (level + 1U >= LEVELS)
-            {
-                StartSqueeze();
-                return;
-            }
-            ++level;                        /* GrowStep lon dan */
+            StartSqueeze();
+            return;
         }
-        return;                             /* moi lan chi an 1 hat */
+        ++level;                            /* GrowStep lon dan */
     }
 }
 
