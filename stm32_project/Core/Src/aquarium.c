@@ -392,6 +392,7 @@ static Object shown[OBJ_COUNT];     /* dang tren man    */
 
 static int32_t fishX, fishY, fishVx, fishVy;
 static int16_t goalX, goalY;
+static int8_t target = -1;           /* hat moi dang duoi, -1 = khong co */
 static int32_t cruise;
 static uint32_t goalUntil, lastTick, lastAction;
 static uint32_t rng = 0x2F6E2B1U;
@@ -523,18 +524,28 @@ static void MoveFish(uint32_t now)
 {
     Object *fish = &scene[OBJ_FISH];
     int16_t x = (int16_t)(fishX / FP);
-    int8_t target = -1;
     int32_t best = 100000;
     int32_t dx, dy, scale, speed;
     uint8_t i;
 
-    for (i = 0U; i < MAX_FOOD; ++i)
+    /* giu muc tieu cu toi khi hat do bi an hoac roi qua thap, neu khong
+     * hai hat cach deu se thay nhau "gan nhat" lam ca quay qua quay lai */
+    if ((target >= 0) &&
+        ((scene[OBJ_FOOD + target].sprite == NULL) || (scene[OBJ_FOOD + target].y > 90)))
     {
-        const Object *f = &scene[OBJ_FOOD + i];
-        if ((f->sprite != NULL) && (f->y <= 90))
+        target = -1;
+    }
+    if (target < 0)
+    {
+        for (i = 0U; i < MAX_FOOD; ++i)
         {
-            int32_t d = Abs32(f->x - (x + fishW[level] / 2)) + Abs32(f->y - (fishY / FP + fishH[level] / 2));
-            if (d < best) { best = d; target = (int8_t)i; }
+            const Object *f = &scene[OBJ_FOOD + i];
+            if ((f->sprite != NULL) && (f->y <= 90))
+            {
+                int32_t d = Abs32(f->x - (x + fishW[level] / 2)) +
+                            Abs32(f->y - (fishY / FP + fishH[level] / 2));
+                if (d < best) { best = d; target = (int8_t)i; }
+            }
         }
     }
 
@@ -602,6 +613,7 @@ static void StartSqueeze(void)
     uint8_t i;
 
     for (i = 0U; i < MAX_FOOD; ++i) { scene[OBJ_FOOD + i].sprite = NULL; }
+    target = -1;
     StartAnim(FISH_SWELL);
 
     squeezeY = (int16_t)(fromY + fromH / 2 - SQUEEZE_H / 2);
@@ -689,6 +701,7 @@ static void CheckEating(void)
         if (hit == 0U) { continue; }
 
         f->sprite = NULL;
+        if (target == (int8_t)i) { target = -1; }
         lastBite = HAL_GetTick();
         AddBubble((int16_t)(mouthX - 2), (int16_t)(mouthY - 6));
         if (++eaten >= FOOD_PER_LEVEL)
@@ -945,6 +958,7 @@ void Aquarium_Init(void)
     fishY = 30 * FP;
     fishVx = fishVy = 0;
     pendingDrops = 0U;
+    target = -1;
     lastTick = lastAction = HAL_GetTick();
     lastBite = lastTick - DIGEST_MS;
     NewGoal(lastTick);
