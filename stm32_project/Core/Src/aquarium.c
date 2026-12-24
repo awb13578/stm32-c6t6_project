@@ -6,6 +6,9 @@
 #define TICK_MS        50U
 #define MAX_FOOD       8U
 #define MAX_BUBBLES    6U
+#define MINI_FISH      2U
+#define COLOR_MINI_A   0xFC66U      /* cam */
+#define COLOR_MINI_B   0x8714U      /* xanh bac ha */
 #define FOOD_PER_LEVEL 5U           /* an 5 hat thi lon them 1 nac */
 #define CHEW_MS        900U         /* thoi gian nhai sau moi hat */
 #define SQUEEZE_MS     5000U        /* thoi gian bi ep */
@@ -112,7 +115,8 @@ enum
     /* thu tu ve: vat sau de len vat truoc */
     OBJ_ROCK, OBJ_ROCK_LINE, OBJ_GRASS_M, OBJ_GRASS_R, OBJ_FERN,
     OBJ_SNAIL_BODY, OBJ_SNAIL, OBJ_CRAB, OBJ_JELLY,
-    OBJ_FISH,
+    OBJ_MINI,                       /* 2 ca nho, boi phia sau ca chinh */
+    OBJ_FISH = OBJ_MINI + MINI_FISH,
     OBJ_FOOD,
     OBJ_BUBBLE = OBJ_FOOD + MAX_FOOD,
     OBJ_COUNT = OBJ_BUBBLE + MAX_BUBBLES
@@ -374,6 +378,29 @@ static const CrabPose crabPose[4][2] = {
     {{&crab20ASprite, 14, 19}, {&crab20BSprite, 14, 19}},
     {{&crab30ASprite, 10, 20}, {&crab30BSprite, 10, 20}},
 };
+/* hai ca nho dang khoi vuong, moi con 2 nhip duoi */
+static const uint8_t miniA0SpriteBits[] = {
+    0x1FU, 0xF1U, 0xC0U, 0x1FU, 0xF1U, 0xC0U, 0x19U, 0xF1U, 0xC0U, 0xF9U,
+    0xFEU, 0x00U, 0xFFU, 0xFEU, 0x00U, 0xFFU, 0xFEU, 0x00U, 0x1FU, 0xF1U,
+    0xC0U, 0x1FU, 0xF1U, 0xC0U, 0x1FU, 0xF1U, 0xC0U,
+};
+static const Sprite miniA0Sprite = {18U, 9U, miniA0SpriteBits};
+static const uint8_t miniA1SpriteBits[] = {
+    0x1FU, 0xF0U, 0x00U, 0x1FU, 0xF1U, 0xC0U, 0x19U, 0xF1U, 0xC0U, 0xF9U,
+    0xFFU, 0xC0U, 0xFFU, 0xFEU, 0x00U, 0xFFU, 0xFFU, 0xC0U, 0x1FU, 0xF1U,
+    0xC0U, 0x1FU, 0xF1U, 0xC0U, 0x1FU, 0xF0U, 0x00U,
+};
+static const Sprite miniA1Sprite = {18U, 9U, miniA1SpriteBits};
+static const uint8_t miniB0SpriteBits[] = {
+    0x1FU, 0x8EU, 0x1FU, 0x8EU, 0x07U, 0x8EU, 0xE7U, 0xF0U, 0xFFU, 0xF0U,
+    0xFFU, 0xF0U, 0x1FU, 0x8EU, 0x1FU, 0x8EU, 0x1FU, 0x8EU,
+};
+static const Sprite miniB0Sprite = {15U, 9U, miniB0SpriteBits};
+static const uint8_t miniB1SpriteBits[] = {
+    0x1FU, 0x80U, 0x1FU, 0x8EU, 0x07U, 0x8EU, 0xE7U, 0xFEU, 0xFFU, 0xF0U,
+    0xFFU, 0xFEU, 0x1FU, 0x8EU, 0x1FU, 0x8EU, 0x1FU, 0x80U,
+};
+static const Sprite miniB1Sprite = {15U, 9U, miniB1SpriteBits};
 static const uint8_t bubbleSpriteBits[] = {
     0x70U, 0x88U, 0x88U, 0x88U, 0x70U,
 };
@@ -387,6 +414,15 @@ static const uint8_t foodDotSpriteBits[] = {
 };
 static const Sprite foodDotSprite = {2U, 2U, foodDotSpriteBits};
 
+typedef struct
+{
+    int32_t x, y, vx, vy;           /* toa do 8.8 */
+    int32_t speed;
+    int16_t goalX, goalY;
+    uint16_t ticks;                 /* con lai truoc khi doi huong */
+} MiniFish;
+
+static MiniFish mini[MINI_FISH];
 static Object scene[OBJ_COUNT];     /* trang thai moi   */
 static Object shown[OBJ_COUNT];     /* dang tren man    */
 
@@ -640,6 +676,52 @@ static uint8_t AnimateTo(int16_t x, int16_t y, int16_t w, int16_t h)
     fish->w = (uint8_t)Ease(fromW, w);
     fish->h = (uint8_t)Ease(fromH, h);
     return (uint8_t)(animTick >= ANIM_TICKS);
+}
+
+static void MiniGoal(MiniFish *m)
+{
+    m->goalX = (int16_t)Random(TFT_WIDTH - 18U);
+    m->goalY = (int16_t)Random(76U);                /* phia tren cay va da */
+    m->speed = (int32_t)(50U + Random(170U));       /* 4..17 px/s */
+    m->ticks = (uint16_t)(40U + Random(100U));      /* 2..7 s */
+}
+
+/* Hai ca nho boi ngau nhien, khong tranh moi */
+static void MoveMiniFish(void)
+{
+    static const Sprite *const look[MINI_FISH][2] =
+        {{&miniA0Sprite, &miniA1Sprite}, {&miniB0Sprite, &miniB1Sprite}};
+    static const uint16_t color[MINI_FISH] = {COLOR_MINI_A, COLOR_MINI_B};
+    uint8_t i;
+
+    for (i = 0U; i < MINI_FISH; ++i)
+    {
+        MiniFish *m = &mini[i];
+        Object *o = &scene[OBJ_MINI + i];
+        int32_t dx = m->goalX * FP - m->x;
+        int32_t dy = m->goalY * FP - m->y;
+        int32_t scale = (Abs32(dx) > Abs32(dy)) ? Abs32(dx) : Abs32(dy);
+
+        if ((m->ticks == 0U) || (scale < 3 * FP))
+        {
+            MiniGoal(m);
+            continue;
+        }
+        --m->ticks;
+        if (scale < 8 * FP) { scale = 8 * FP; }     /* giam toc khi toi noi */
+
+        m->vx += ((int32_t)((int64_t)dx * m->speed / scale) - m->vx) / 6;
+        m->vy += ((int32_t)((int64_t)dy * m->speed / scale) - m->vy) / 6;
+        m->x += m->vx;
+        m->y += m->vy;
+
+        /* nguong tranh quay dau lien tuc khi gan nhu boi thang dung */
+        if (m->vx > 24) { o->flip = 1U; }
+        else if (m->vx < -24) { o->flip = 0U; }
+
+        Place((uint8_t)(OBJ_MINI + i), look[i][((frame / 4U) + i) % 2U],
+              (int16_t)(m->x / FP), (int16_t)(m->y / FP), color[i]);
+    }
 }
 
 /* Ca qua to: phinh ra tai cho -> bi ep, rung 5 s -> thu nho dan */
@@ -951,6 +1033,14 @@ void Aquarium_Init(void)
     crabX = crabGoal = 60;
     PlaceCrab(0U);
 
+    for (i = 0U; i < MINI_FISH; ++i)
+    {
+        mini[i].x = (int32_t)(20U + i * 100U) * FP;
+        mini[i].y = (int32_t)(15U + i * 45U) * FP;
+        mini[i].vx = mini[i].vy = 0;
+        MiniGoal(&mini[i]);
+    }
+
     level = eaten = squeezed = 0U;
     curW = fishW[0];
     curH = fishH[0];
@@ -1042,6 +1132,7 @@ void Aquarium_Update(void)
     scene[OBJ_FERN].wave = (uint8_t)(1U + (frame / 4U) % 16U);
 
     MoveSnail();
+    MoveMiniFish();
 
     /* sua len xuong rat cham */
     jellyY = (int16_t)((frame / 8U) % 60U);
