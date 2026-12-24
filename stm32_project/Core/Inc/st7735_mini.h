@@ -17,6 +17,7 @@ extern "C" {
 #define COLOR_YELLOW  0xFFE0U
 
 void ST7735_Init(SPI_HandleTypeDef *hspi);
+void ST7735_SetOrientation(uint8_t rotate180, uint8_t mirror);
 void ST7735_FillScreen(uint16_t color);
 void ST7735_DrawPixel(uint16_t x, uint16_t y, uint16_t color);
 void ST7735_BeginWindow(uint16_t x, uint16_t y, uint16_t width, uint16_t height);

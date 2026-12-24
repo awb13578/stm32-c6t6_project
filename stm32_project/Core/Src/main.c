@@ -35,6 +35,9 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+/* Huong man hinh: sua 0/1 roi nap lai */
+#define SCREEN_ROTATE_180   0U   /* 0 = thuan, 1 = nguoc (xoay 180 do) */
+#define SCREEN_MIRROR       0U   /* 1 = lat guong trai-phai (nhin qua lang kinh) */
 
 /* USER CODE END PD */
 
@@ -94,6 +97,7 @@ int main(void)
   MX_SPI1_Init();
   /* USER CODE BEGIN 2 */
   ST7735_Init(&hspi1);
+  ST7735_SetOrientation(SCREEN_ROTATE_180, SCREEN_MIRROR);
   ST7735_FillScreen(COLOR_BLACK);
   Aquarium_Init();
 

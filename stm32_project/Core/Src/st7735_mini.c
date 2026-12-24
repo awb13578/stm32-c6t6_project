@@ -179,6 +179,17 @@ void ST7735_Init(SPI_HandleTypeDef *hspi)
     HAL_Delay(120U);
 }
 
+/* Goi sau ST7735_Init. Man ngang: goc la 0xA0 (MY | MV) */
+void ST7735_SetOrientation(uint8_t rotate180, uint8_t mirror)
+{
+    uint8_t memoryAccess = 0xA0U;
+
+    if (rotate180 != 0U) { memoryAccess ^= 0xC0U; }     /* dao ca MY va MX */
+    if (mirror != 0U) { memoryAccess ^= 0x80U; }        /* dao MY: trai <-> phai */
+
+    ST7735_WriteRegister(ST7735_MADCTL, &memoryAccess, 1U);
+}
+
 void ST7735_FillScreen(uint16_t color)
 {
     uint8_t row[2U * TFT_WIDTH];
