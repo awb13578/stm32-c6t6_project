@@ -49,6 +49,8 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
+volatile uint32_t maxUs;    /* khung lau nhat da do (us) */
+volatile uint32_t fps;      /* so khung da ve trong 1 s gan nhat */
 static uint32_t lastFoodButtonTick;
 static uint8_t foodButtonAccepted;
 
@@ -101,6 +103,14 @@ int main(void)
   ST7735_FillScreen(COLOR_BLACK);
   Aquarium_Init();
 
+  /* bo dem chu ky CPU de do thoi gian moi khung */
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CYCCNT = 0U;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+  uint32_t frames = 0U;
+  uint32_t fpsStart = HAL_GetTick();
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -110,8 +120,21 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    uint32_t t0 = DWT->CYCCNT;
     Aquarium_Update();
     Aquarium_Render();
+    uint32_t us = (DWT->CYCCNT - t0) / (SystemCoreClock / 1000000U);
+    if (us > maxUs) { maxUs = us; }
+
+    /* vong lap rong chi ton vai us, tren 500 us la co ve khung */
+    if (us > 500U) { ++frames; }
+    uint32_t elapsed = HAL_GetTick() - fpsStart;
+    if (elapsed >= 1000U)
+    {
+        fps = (frames * 1000U + elapsed / 2U) / elapsed;
+        frames = 0U;
+        fpsStart += elapsed;
+    }
   }
   /* USER CODE END 3 */
 }
