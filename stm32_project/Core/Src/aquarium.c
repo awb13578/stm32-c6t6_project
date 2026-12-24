@@ -1,3 +1,6 @@
+/* file nay ve tung pixel: luon toi uu, ke ca khi build Debug (-O0) */
+#pragma GCC optimize ("O2")
+
 #include "aquarium.h"
 #include "main.h"
 #include "st7735_mini.h"
@@ -516,17 +519,37 @@ static const int16_t cosQ[TILT_MAX + 1U] =
 static const int8_t sine[16] =
     {0, 24, 45, 59, 64, 59, 45, 24, 0, -24, -45, -59, -64, -59, -45, -24};
 
-/* Do cao mat cat tai cot x (noi suy giua hai diem gap khuc) */
-static int16_t Ground(int16_t x)
+static uint8_t groundTab[TFT_WIDTH];    /* do cao mat cat tung cot, tinh 1 lan */
+static int8_t fishBottom[48];           /* diem thap nhat tung cot anh ca */
+
+static void BuildTables(void)
 {
+    int16_t x, src, row;
     uint8_t i = 1U;
 
+    for (x = 0; x < (int16_t)TFT_WIDTH; ++x)
+    {
+        while (x > (int16_t)groundX[i]) { ++i; }
+        groundTab[x] = (uint8_t)(groundY[i - 1U] + (groundY[i] - groundY[i - 1U]) *
+                                 (x - groundX[i - 1U]) / (groundX[i] - groundX[i - 1U]));
+    }
+    for (src = 0; src < (int16_t)fishSprite.w; ++src)
+    {
+        for (row = (int16_t)(fishSprite.h - 1); row >= 0; --row)
+        {
+            if ((fishSprite.bits[row * ((fishSprite.w + 7) / 8) + src / 8] &
+                 (0x80U >> (src % 8))) != 0U) { break; }
+        }
+        fishBottom[src] = (int8_t)row;
+    }
+}
+
+/* Do cao mat cat tai cot x */
+static int16_t Ground(int16_t x)
+{
     if (x < 0) { x = 0; }
     if (x > (int16_t)TFT_WIDTH - 1) { x = (int16_t)TFT_WIDTH - 1; }
-    while (x > (int16_t)groundX[i]) { ++i; }
-
-    return (int16_t)(groundY[i - 1U] + (groundY[i] - groundY[i - 1U]) *
-                     (x - groundX[i - 1U]) / (groundX[i] - groundX[i - 1U]));
+    return (int16_t)groundTab[x];
 }
 
 static uint32_t Random(uint32_t n)
@@ -704,12 +727,7 @@ static int16_t FloorCy(int16_t cx, int16_t w, int16_t h, uint8_t a, uint8_t flip
 
     for (src = 1; src < (int16_t)fishSprite.w; src = (int16_t)(src + 2))
     {
-        /* diem thap nhat cua cot anh nay */
-        for (row = (int16_t)(fishSprite.h - 1); row >= 0; --row)
-        {
-            if ((fishSprite.bits[row * ((fishSprite.w + 7) / 8) + src / 8] &
-                 (0x80U >> (src % 8))) != 0U) { break; }
-        }
+        row = fishBottom[src];                  /* diem thap nhat cua cot anh */
         if (row < 0) { continue; }
 
         int32_t u = src * w / fishSprite.w - w / 2;
@@ -1389,6 +1407,9 @@ static void DrawBackground(uint8_t *line, int16_t x0, int16_t x1, int16_t y)
 {
     uint16_t water = Water(y);
     int16_t x;
+    /* hat cat: (x*7 + y*13 + x*y) % 19, cong don theo cot thay vi chia */
+    uint16_t dot = (uint16_t)((x0 * 7 + y * 13 + x0 * y) % 19);
+    uint16_t step = (uint16_t)((7 + y) % 19);
 
     for (x = x0; x < x1; ++x)
     {
@@ -1401,11 +1422,13 @@ static void DrawBackground(uint8_t *line, int16_t x0, int16_t x1, int16_t y)
             if (depth >= 0)
             {
                 if (depth < 2) { color = COLOR_SAND_LIGHT; }
-                else if (((x * 7 + y * 13 + x * y) % 19) == 0) { color = COLOR_SAND_DOT; }
+                else if (dot == 0U) { color = COLOR_SAND_DOT; }
                 else { color = COLOR_SAND; }
             }
         }
         SetPixel(line, (int16_t)(x - x0), color);
+        dot = (uint16_t)(dot + step);
+        if (dot >= 19U) { dot = (uint16_t)(dot - 19U); }
     }
 }
 
@@ -1444,6 +1467,56 @@ static void Bounds(const Object *o, int16_t *x0, int16_t *y0, int16_t *x1, int16
     }
 }
 
+/* Chia lam tron xuong (b > 0) */
+static int32_t FloorDiv(int32_t a, int32_t b)
+{
+    return (a >= 0) ? (a / b) : -((-a + b - 1) / b);
+}
+
+/* Thu hep [*first, *last) sao cho lo <= base + k*step < hi */
+static void Narrow(int32_t base, int32_t step, int32_t lo, int32_t hi,
+                   int32_t *first, int32_t *last)
+{
+    int32_t a, b;
+
+    if (step == 0)
+    {
+        if ((base < lo) || (base >= hi)) { *last = *first; }
+        return;
+    }
+    if (step < 0)                   /* lat dau de buoc luon duong */
+    {
+        int32_t t = lo;
+        base = -base;
+        step = -step;
+        lo = 1 - hi;
+        hi = 1 - t;
+    }
+    a = FloorDiv(lo - base + step - 1, step);
+    b = FloorDiv(hi - 1 - base, step) + 1;
+    if (a > *first) { *first = a; }
+    if (b < *last) { *last = b; }
+}
+
+/* Doan [*xa, *xb) tren dong y co the co diem cua ca dang cui; 0 = khong co */
+static uint8_t TiltSpan(const Object *o, int16_t y, int16_t *xa, int16_t *xb)
+{
+    int16_t cx = (int16_t)(o->x + o->w / 2);
+    int16_t dy = (int16_t)(y - (o->y + o->h / 2));
+    int32_t c = cosQ[o->angle];
+    int32_t sn = (o->flip != 0U) ? sinQ[o->angle] : -sinQ[o->angle];
+    int16_t m = (int16_t)(o->h / 12 + 1);                   /* than con uon song */
+    int32_t first = -1000, last = 1000;
+
+    Narrow(dy * sn + 128, c, -(o->w / 2) * 256, (o->w - o->w / 2) * 256, &first, &last);
+    Narrow(dy * c + 128, -sn, -(o->h / 2 + m) * 256, (o->h - o->h / 2 + m) * 256,
+           &first, &last);
+    if (first >= last) { return 0U; }
+    *xa = (int16_t)(cx + first);
+    *xb = (int16_t)(cx + last);
+    return 1U;
+}
+
 /* 1 dong cua ca dang cui: voi moi diem tren man, xoay nguoc ve khung ca */
 static void DrawTiltedRow(uint8_t *line, const Object *o, int16_t x0, int16_t x1, int16_t y)
 {
@@ -1452,11 +1525,17 @@ static void DrawTiltedRow(uint8_t *line, const Object *o, int16_t x0, int16_t x1
     int16_t dy = (int16_t)(y - (o->y + o->h / 2));
     int32_t c = cosQ[o->angle];
     int32_t sn = (o->flip != 0U) ? sinQ[o->angle] : -sinQ[o->angle];
-    int32_t u = (x0 - cx) * c + dy * sn + 128;      /* toa do 8.8, cong dan theo cot */
-    int32_t v = -(x0 - cx) * sn + dy * c + 128;
-    int16_t x;
+    int32_t scaleY = (((int32_t)s->h << 16) + o->h - 1) / o->h;    /* thay cho chia */
+    int32_t u, v;
+    int16_t x, xa, xb;
 
-    for (x = x0; x < x1; ++x, u += c, v -= sn)
+    if (TiltSpan(o, y, &xa, &xb) == 0U) { return; }
+    if (xa < x0) { xa = x0; }
+    if (xb > x1) { xb = x1; }
+    u = (xa - cx) * c + dy * sn + 128;              /* toa do 8.8, cong dan theo cot */
+    v = -(xa - cx) * sn + dy * c + 128;
+
+    for (x = xa; x < xb; ++x, u += c, v -= sn)
     {
         int16_t col = (int16_t)((u >> 8) + o->w / 2);
         int16_t r, src;
@@ -1464,7 +1543,7 @@ static void DrawTiltedRow(uint8_t *line, const Object *o, int16_t x0, int16_t x1
         if ((col < 0) || (col >= o->w)) { continue; }
         r = (int16_t)((v >> 8) + o->h / 2 - fishOff[col]);
         if ((r < 0) || (r >= o->h)) { continue; }
-        r = (int16_t)(r * s->h / o->h);
+        r = (int16_t)((r * scaleY) >> 16);
         src = fishSrc[col];
         if ((s->bits[r * ((s->w + 7) / 8) + src / 8] & (0x80U >> (src % 8))) != 0U)
         {
@@ -1632,10 +1711,45 @@ static void AddRect(const Object *o)
     rects[rectCount++] = n;
 }
 
+#define BAND_ROWS  8
+
+/* Noi rong [*x0, *x1) de phu ca (cu hoac moi) tren dong y */
+static void CoverRow(const Object *o, int16_t y, int16_t *x0, int16_t *x1)
+{
+    int16_t a, b, c, d;
+
+    if (o->sprite == NULL) { return; }
+    Bounds(o, &a, &b, &c, &d);
+    if ((y < b) || (y >= d)) { return; }
+    if ((o->angle != 0U) && (TiltSpan(o, y, &a, &c) == 0U)) { return; }
+    if (a < *x0) { *x0 = a; }
+    if (c > *x1) { *x1 = c; }
+}
+
+/* Ca dang cui nam cheo nen khung chu nhat bao quanh phan lon la trong:
+ * gui tung dai hep theo dung than ca, do ton SPI va CPU hon */
+static void DrawTiltedFish(const Object *old, const Object *now)
+{
+    int16_t top, y;
+
+    for (top = 0; top < (int16_t)TFT_HEIGHT; top = (int16_t)(top + BAND_ROWS))
+    {
+        int16_t x0 = TFT_WIDTH, x1 = 0;
+
+        for (y = top; y < top + BAND_ROWS; ++y)
+        {
+            CoverRow(old, y, &x0, &x1);
+            CoverRow(now, y, &x0, &x1);
+        }
+        DrawRect(x0, top, x1, (int16_t)(top + BAND_ROWS));     /* rong <= 0 thi bo qua */
+    }
+}
+
 void Aquarium_Init(void)
 {
     uint8_t i;
 
+    BuildTables();
     for (i = 0U; i < OBJ_COUNT; ++i)
     {
         scene[i].sprite = NULL;
@@ -1828,6 +1942,8 @@ void Aquarium_Render(void)
 {
     static uint8_t first = 1U;
     uint8_t i;
+    uint8_t tiltedDraw = 0U;
+    Object oldFish;
 
     if (dirty == 0U) { return; }
     dirty = 0U;
@@ -1853,8 +1969,16 @@ void Aquarium_Render(void)
         {
             continue;
         }
-        AddRect(o);                  /* cho cu (ghep nen de xoa) */
-        AddRect(n);                  /* cho moi */
+        if ((i == OBJ_FISH) && ((n->angle != 0U) || (o->angle != 0U)))
+        {
+            oldFish = *o;            /* ve rieng theo dai, xem DrawTiltedFish */
+            tiltedDraw = 1U;
+        }
+        else
+        {
+            AddRect(o);              /* cho cu (ghep nen de xoa) */
+            AddRect(n);              /* cho moi */
+        }
         *o = *n;
     }
 
@@ -1862,4 +1986,5 @@ void Aquarium_Render(void)
     {
         DrawRect(rects[i].x0, rects[i].y0, rects[i].x1, rects[i].y1);
     }
+    if (tiltedDraw != 0U) { DrawTiltedFish(&oldFish, &scene[OBJ_FISH]); }
 }
