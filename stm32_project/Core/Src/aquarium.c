@@ -38,6 +38,8 @@
                         ((fromAngle != 0U) ? POP_TICKS : SWELL_TICKS))
 #define TILT_MAX       15U          /* goc cui dau tinh theo nac 3 do: 15 = 45 do */
 #define POP_TICKS      10U          /* dang cui ma lon len: phong + xoay ngang 0,5 s */
+#define BITE_HOLD_MS   200U         /* cui an xong giu nguyen dang 0,2 s */
+#define TURN_DELAY_MS  150U         /* ngang nguoi roi 0,15 s moi duoc quay dau */
 #define SQUEEZE_Y_MAX  34           /* bi ep van nam tren mat cat */
 
 enum { FISH_NORMAL, FISH_SWELL, FISH_SQUEEZE, FISH_SHRINK };
@@ -507,6 +509,7 @@ static uint32_t craveAt[EATERS];    /* thoi diem bat dau them bong bong */
 static uint32_t dotAt[MINI_FISH];   /* thoi diem duoc an hat '.' tiep theo */
 static uint8_t textAge[MAX_TEXTS];
 static uint8_t tilt;                /* nac cui dau hien tai cua ca chinh */
+static uint32_t turnAt;             /* truoc luc nay chua duoc quay dau */
 static uint8_t popTick, popAngle;   /* animation phong to + xoay ngang */
 static uint8_t fromAngle;           /* goc luc bat dau animation bi ep */
 
@@ -875,6 +878,19 @@ static void MoveFish(uint32_t now)
     uint8_t i;
     uint8_t full = (uint8_t)((now - lastBite) < eatDelay[level]);   /* dang chan an */
 
+    if (tilt != 0U) { turnAt = now + TURN_DELAY_MS; }
+
+    /* vua cui an xong: dung yen mot chut roi moi ngang len */
+    if ((tilt != 0U) && (popTick == 0U) && ((now - lastBite) < BITE_HOLD_MS))
+    {
+        fishVx = fishVy = 0;
+        GrowStep();
+        ClampFish();
+        PlaceFish();
+        return;
+    }
+    uint8_t canTurn = (uint8_t)((tilt == 0U) && ((int32_t)(now - turnAt) >= 0));
+
     /* giu muc tieu cu toi khi hat do bi an hoac roi qua thap, neu khong
      * hai hat cach deu se thay nhau "gan nhat" lam ca quay qua quay lai */
     if ((target >= 0) &&
@@ -922,8 +938,8 @@ static void MoveFish(uint32_t now)
         else if (f->x > x + (2 * curW) / 3) { want = 1U; }
         else if (f->x < x + curW / 3) { want = 0U; }
 
-        /* dang cui thi ngang len da roi moi quay dau */
-        if (tilt == 0U) { fish->flip = want; }
+        /* dang cui thi ngang len, cho mot chut roi moi quay dau */
+        if (canTurn != 0U) { fish->flip = want; }
 
         need = NeededAngle(fx, fy, fish->flip);
         AimAt(fx, fy, need, fish->flip, &cx, &cy);
@@ -948,6 +964,12 @@ static void MoveFish(uint32_t now)
         goalY = (int16_t)(cy - curH / 2);
         speed = 384;                                        /* 30 px/s */
         goalUntil = now;
+        if (want != fish->flip)     /* chua duoc quay: dung cho, khong lui */
+        {
+            goalX = x;
+            goalY = (int16_t)(fishY / FP);
+            fishVx = fishVy = 0;
+        }
     }
     else if (full != 0U)
     {
@@ -988,7 +1010,7 @@ static void MoveFish(uint32_t now)
     GrowStep();
     ClampFish();
 
-    if (f == NULL)
+    if ((f == NULL) && (canTurn != 0U))
     {
         if (fishVx > 24) { fish->flip = 1U; }
         else if (fishVx < -24) { fish->flip = 0U; }
@@ -1788,6 +1810,7 @@ void Aquarium_Init(void)
     fishY = 30 * FP;
     fishVx = fishVy = 0;
     tilt = popTick = popAngle = fromAngle = 0U;
+    turnAt = HAL_GetTick();
     pendingDrops = 0U;
     target = -1;
     lastTick = lastAction = HAL_GetTick();
