@@ -31,7 +31,11 @@
 #define SQUEEZE_H      70
 #define SWELL_TICKS    5U           /* phinh luc tran be: 0,25 s */
 #define SHRINK_TICKS   20U          /* thu nho: 1 s */
-#define ANIM_TICKS     ((squeezed == FISH_SWELL) ? SWELL_TICKS : SHRINK_TICKS)
+#define ANIM_TICKS     ((squeezed != FISH_SWELL) ? SHRINK_TICKS : \
+                        ((fromAngle != 0U) ? POP_TICKS : SWELL_TICKS))
+#define TILT_MAX       15U          /* goc cui dau tinh theo nac 3 do: 15 = 45 do */
+#define POP_TICKS      10U          /* dang cui ma lon len: phong + xoay ngang 0,5 s */
+#define SQUEEZE_Y_MAX  34           /* bi ep van nam tren mat cat */
 
 enum { FISH_NORMAL, FISH_SWELL, FISH_SQUEEZE, FISH_SHRINK };
 #define FP             256          /* toa do 8.8: 256 = 1 pixel */
@@ -122,6 +126,7 @@ typedef struct
     uint8_t flip;
     uint8_t wave;                   /* pha uon luon cua than, 0 = khong uon */
     int8_t sway;                    /* do nghieng phan ngon (cay, co) */
+    uint8_t angle;                  /* ca chinh: nac cui dau, 0 = nam ngang */
 } Object;
 
 enum
@@ -498,6 +503,18 @@ static uint32_t lastBite;
 static uint32_t craveAt[EATERS];    /* thoi diem bat dau them bong bong */
 static uint32_t dotAt[MINI_FISH];   /* thoi diem duoc an hat '.' tiep theo */
 static uint8_t textAge[MAX_TEXTS];
+static uint8_t tilt;                /* nac cui dau hien tai cua ca chinh */
+static uint8_t popTick, popAngle;   /* animation phong to + xoay ngang */
+static uint8_t fromAngle;           /* goc luc bat dau animation bi ep */
+
+/* sin/cos (x256) cua cac goc 0..45 do, buoc 3 do */
+static const int16_t sinQ[TILT_MAX + 1U] =
+    {0, 13, 27, 40, 53, 66, 79, 92, 104, 116, 128, 139, 150, 161, 171, 181};
+static const int16_t cosQ[TILT_MAX + 1U] =
+    {256, 256, 255, 253, 250, 247, 243, 239, 234, 228, 222, 215, 207, 199, 190, 181};
+
+static const int8_t sine[16] =
+    {0, 24, 45, 59, 64, 59, 45, 24, 0, -24, -45, -59, -64, -59, -45, -24};
 
 /* Do cao mat cat tai cot x (noi suy giua hai diem gap khuc) */
 static int16_t Ground(int16_t x)
@@ -667,21 +684,129 @@ static void NewGoal(uint32_t now)
     goalUntil = now + 2000U + Random(5000U);
 }
 
+/* Nua be rong / nua chieu cao cua khung ca sau khi xoay */
+static int16_t HalfW(int16_t w, int16_t h, uint8_t a)
+{
+    return (a == 0U) ? (int16_t)(w / 2) : (int16_t)((w * cosQ[a] + h * sinQ[a]) / 512 + 1);
+}
+
+static int16_t HalfH(int16_t w, int16_t h, uint8_t a)
+{
+    return (a == 0U) ? (int16_t)(h / 2) : (int16_t)((w * sinQ[a] + h * cosQ[a]) / 512 + 1);
+}
+
+/* Do cao lon nhat cua TAM ca (tai cx) ma khong diem nao cua ca lun vao cat */
+static int16_t FloorCy(int16_t cx, int16_t w, int16_t h, uint8_t a, uint8_t flip)
+{
+    int16_t best = (int16_t)TFT_HEIGHT;
+    int16_t sn = (flip != 0U) ? sinQ[a] : (int16_t)-sinQ[a];
+    int16_t src, row;
+
+    for (src = 1; src < (int16_t)fishSprite.w; src = (int16_t)(src + 2))
+    {
+        /* diem thap nhat cua cot anh nay */
+        for (row = (int16_t)(fishSprite.h - 1); row >= 0; --row)
+        {
+            if ((fishSprite.bits[row * ((fishSprite.w + 7) / 8) + src / 8] &
+                 (0x80U >> (src % 8))) != 0U) { break; }
+        }
+        if (row < 0) { continue; }
+
+        int32_t u = src * w / fishSprite.w - w / 2;
+        int32_t v = (row + 1) * h / fishSprite.h - 1 - h / 2;
+        if (flip != 0U) { u = -u; }
+
+        int16_t x = (int16_t)((u * cosQ[a] - v * sn) / 256);
+        int16_t y = (int16_t)((u * sn + v * cosQ[a]) / 256);
+        int16_t wave = (int16_t)((h / 12) * (src + 16) / 63);       /* chua cho than uon */
+        int16_t limit = (int16_t)(Ground((int16_t)(cx + x)) - 1 - y - wave);
+
+        if (limit < best) { best = limit; }
+    }
+    return best;
+}
+
+/* Toa do mieng, co tinh goc cui */
+static void Mouth(const Object *o, int16_t *mx, int16_t *my)
+{
+    int16_t u = (int16_t)(((o->flip != 0U) ? o->w - 2 : 1) - o->w / 2);
+    int16_t sn = (o->flip != 0U) ? sinQ[o->angle] : (int16_t)-sinQ[o->angle];
+
+    *mx = (int16_t)(o->x + o->w / 2 + u * cosQ[o->angle] / 256);
+    *my = (int16_t)(o->y + o->h / 2 + u * sn / 256);
+}
+
+/* Cho dat tam ca de mieng toi (fx, fy) voi goc cui a */
+static void AimAt(int16_t fx, int16_t fy, uint8_t a, uint8_t flip, int16_t *cx, int16_t *cy)
+{
+    int16_t r = (int16_t)(curW / 2 - 1);
+    int16_t half = HalfW(curW, curH, a);
+    int16_t x = (int16_t)(fx - ((flip != 0U) ? r : -r) * cosQ[a] / 256);
+    int16_t y = (int16_t)(fy - r * sinQ[a] / 256);
+    int16_t floor;
+
+    if (x < half) { x = half; }
+    if (x > (int16_t)TFT_WIDTH - half) { x = (int16_t)((int16_t)TFT_WIDTH - half); }
+    floor = FloorCy(x, curW, curH, a, flip);
+    *cx = x;
+    *cy = (y > floor) ? floor : y;
+}
+
+/* Goc cui nho nhat de mieng cham toi moi; 0 = moi o tren cao, khong can xoay */
+static uint8_t NeededAngle(int16_t fx, int16_t fy, uint8_t flip)
+{
+    uint8_t a;
+    int16_t cx, cy;
+
+    for (a = 0U; a < TILT_MAX; ++a)
+    {
+        AimAt(fx, fy, a, flip, &cx, &cy);
+        if (fy - (cy + (curW / 2 - 1) * sinQ[a] / 256) <= 2) { break; }
+    }
+    return a;
+}
+
 static void PlaceFish(void)
 {
-    Place(OBJ_FISH, &fishSprite, (int16_t)(fishX / FP), (int16_t)(fishY / FP), COLOR_FISH);
-    scene[OBJ_FISH].w = (uint8_t)curW;
-    scene[OBJ_FISH].h = (uint8_t)curH;
+    Object *o = &scene[OBJ_FISH];
+    int16_t w = curW;
+    int16_t h = curH;
+    int16_t cx = (int16_t)(fishX / FP + curW / 2);
+    int16_t cy = (int16_t)(fishY / FP + curH / 2);
+
+    if (popTick != 0U)
+    {
+        /* phong to nhat o giua animation (+1/6), dong thoi xoay dan ve ngang */
+        uint8_t t = (uint8_t)(POP_TICKS - popTick);
+        int16_t swell = sine[(t * 8U) / POP_TICKS];
+
+        w = (int16_t)(curW + curW * swell / 384);
+        h = (int16_t)(curH + curH * swell / 384);
+        --popTick;
+        tilt = (uint8_t)(popAngle * popTick / POP_TICKS);
+    }
+    Place(OBJ_FISH, &fishSprite, (int16_t)(cx - w / 2), (int16_t)(cy - h / 2), COLOR_FISH);
+    o->w = (uint8_t)w;
+    o->h = (uint8_t)h;
+    o->angle = tilt;
 }
 
 static void ClampFish(void)
 {
-    int32_t maxX = (int32_t)((int16_t)TFT_WIDTH - curW) * FP;
-    int32_t maxY = (int32_t)((int16_t)TFT_HEIGHT - curH) * FP;   /* xuong duoc toi cat */
+    uint8_t flip = scene[OBJ_FISH].flip;
+    int16_t halfW = HalfW(curW, curH, tilt);
+    int16_t halfH = HalfH(curW, curH, tilt);
+    int32_t minX = (int32_t)(halfW - curW / 2) * FP;
+    int32_t maxX = (int32_t)((int16_t)TFT_WIDTH - halfW - curW / 2) * FP;
+    int32_t minY = (int32_t)(halfH - curH / 2) * FP;
+    int32_t maxY;
 
-    if (fishX < 0) { fishX = 0; }
+    if (fishX < minX) { fishX = minX; }
     if (fishX > maxX) { fishX = maxX; }
-    if (fishY < 0) { fishY = 0; }
+    /* day duoi la mat cat (tinh theo dang ca), khong phai mep man */
+    maxY = (int32_t)(FloorCy((int16_t)(fishX / FP + curW / 2), curW, curH, tilt, flip)
+                     - curH / 2) * FP;
+    if (fishY < minY) { fishY = minY; }
     if (fishY > maxY) { fishY = maxY; }
 }
 static void GrowStep(void)
@@ -763,17 +888,46 @@ static void MoveFish(uint32_t now)
         if (b >= 0) { f = &scene[OBJ_BUBBLE + b]; }
     }
 
+    uint8_t wantTilt = 0U;
+
     if (f != NULL)
     {
-        /* quay ve phia mieng toi gan hat hon; hai phia nhu nhau thi theo vi tri ca */
-        if (GapLeft(f) < GapRight(f)) { fish->flip = 0U; }
-        else if (GapRight(f) < GapLeft(f)) { fish->flip = 1U; }
-        else if (f->x > x + (2 * curW) / 3) { fish->flip = 1U; }
-        else if (f->x < x + curW / 3) { fish->flip = 0U; }
+        uint8_t want = fish->flip;
+        int16_t fx = (int16_t)(f->x + 1);
+        int16_t fy = (int16_t)(f->y + 1);
+        int16_t cx, cy, nowX, floor0;
+        uint8_t need;
 
-        /* moi co ca deu dua MIENG toi moi (cung cong thuc voi CheckEating) */
-        goalX = (int16_t)(f->x + 1 - ((fish->flip != 0U) ? curW - 2 : 1));
-        goalY = (int16_t)(f->y + 1 - curH / 2);
+        /* quay ve phia mieng toi gan hat hon; hai phia nhu nhau thi theo vi tri ca */
+        if (GapLeft(f) < GapRight(f)) { want = 0U; }
+        else if (GapRight(f) < GapLeft(f)) { want = 1U; }
+        else if (f->x > x + (2 * curW) / 3) { want = 1U; }
+        else if (f->x < x + curW / 3) { want = 0U; }
+
+        /* dang cui thi ngang len da roi moi quay dau */
+        if (tilt == 0U) { fish->flip = want; }
+
+        need = NeededAngle(fx, fy, fish->flip);
+        AimAt(fx, fy, need, fish->flip, &cx, &cy);
+        nowX = (int16_t)(x + curW / 2);
+        floor0 = FloorCy(nowX, curW, curH, 0U, fish->flip);
+
+        if ((need != 0U) && (want == fish->flip))
+        {
+            /* xuong cham cat truoc, toi gan hat roi moi cui dau */
+            if ((tilt != 0U) ||
+                ((fishY / FP + curH / 2 >= floor0 - 4) && (Abs32(cx - nowX) < 16)))
+            {
+                wantTilt = need;
+            }
+            else
+            {
+                cy = FloorCy(cx, curW, curH, 0U, fish->flip);
+            }
+        }
+
+        goalX = (int16_t)(cx - curW / 2);
+        goalY = (int16_t)(cy - curH / 2);
         speed = 384;                                        /* 30 px/s */
         goalUntil = now;
     }
@@ -806,6 +960,13 @@ static void MoveFish(uint32_t now)
     fishX += fishVx;
     fishY += fishVy;
 
+    /* cui / ngang len tu tu, moi nhip 3 do */
+    if (popTick == 0U)
+    {
+        if (tilt < wantTilt) { ++tilt; }
+        else if (tilt > wantTilt) { --tilt; }
+    }
+
     GrowStep();
     ClampFish();
 
@@ -826,6 +987,9 @@ static void StartAnim(uint8_t phase)
     fromY = scene[OBJ_FISH].y;
     fromW = scene[OBJ_FISH].w;
     fromH = scene[OBJ_FISH].h;
+    fromAngle = scene[OBJ_FISH].angle;
+    tilt = 0U;
+    popTick = 0U;
 }
 
 static void StartSqueeze(void)
@@ -835,7 +999,7 @@ static void StartSqueeze(void)
 
     squeezeY = (int16_t)(fromY + fromH / 2 - SQUEEZE_H / 2);
     if (squeezeY < 4) { squeezeY = 4; }
-    if (squeezeY > 50) { squeezeY = 50; }
+    if (squeezeY > SQUEEZE_Y_MAX) { squeezeY = SQUEEZE_Y_MAX; }
 }
 
 /* Noi suy tu diem dau toi dich, nhanh dan roi cham dan (smoothstep) */
@@ -856,6 +1020,7 @@ static uint8_t AnimateTo(int16_t x, int16_t y, int16_t w, int16_t h)
     fish->y = Ease(fromY, y);
     fish->w = (uint8_t)Ease(fromW, w);
     fish->h = (uint8_t)Ease(fromH, h);
+    fish->angle = (uint8_t)Ease(fromAngle, 0);
     return (uint8_t)(animTick >= ANIM_TICKS);
 }
 
@@ -941,6 +1106,20 @@ static void MoveMiniFish(void)
         m->vy += ((int32_t)((int64_t)dy * m->speed / scale) - m->vy) / 6;
         m->x += m->vx;
         m->y += m->vy;
+        {
+            /* day ca nho dung o mat cat */
+            int16_t mx = (int16_t)(m->x / FP);
+            int16_t top = Ground((int16_t)(mx + 2));
+            int16_t mid = Ground((int16_t)(mx + look[i][0]->w / 2));
+            int16_t end = Ground((int16_t)(mx + look[i][0]->w - 3));
+
+            if (mid < top) { top = mid; }
+            if (end < top) { top = end; }
+            if (m->y > (int32_t)(top + 1 - look[i][0]->h) * FP)
+            {
+                m->y = (int32_t)(top + 1 - look[i][0]->h) * FP;
+            }
+        }
 
         /* nguong tranh quay dau lien tuc khi gan nhu boi thang dung */
         if (prey == NULL)
@@ -964,7 +1143,7 @@ static void MoveMiniFish(void)
                     Object *d = &scene[OBJ_FOOD + k];
 
                     if ((d->sprite == &foodDotSprite) && (Abs32(d->x - mx) <= 4) &&
-                        (Abs32(d->y - my) <= 4))
+                        (Abs32(d->y - my) <= 9))       /* hat nam tren cat, duoi mieng */
                     {
                         d->sprite = NULL;
                         dotAt[i] = now + MINI_DOT_MS;
@@ -1025,14 +1204,14 @@ static int16_t SuckStep(int16_t d)
 static void CheckEating(void)
 {
     const Object *fish = &scene[OBJ_FISH];
-    int16_t mouthX = (int16_t)(fish->x + ((fish->flip != 0U) ? fish->w - 2 : 1));
-    int16_t mouthY = (int16_t)(fish->y + fish->h / 2);
+    int16_t mouthX, mouthY;
     int32_t best = 100000;
     int8_t pick = -1;
     Object *f;
     uint8_t i;
 
     if ((HAL_GetTick() - lastBite) < eatDelay[level]) { return; }   /* dang chan an */
+    Mouth(fish, &mouthX, &mouthY);
 
     for (i = 0U; i < MAX_FOOD; ++i)
     {
@@ -1042,7 +1221,9 @@ static void CheckEating(void)
         if (c->sprite == NULL) { continue; }
         dx = Abs32(c->x + 1 - mouthX);
         dy = Abs32(c->y + 1 - mouthY);
-        if ((dx > eatReach[level]) || (dy > eatReach[level])) { continue; }
+        /* dang cui thi voi them duoc 4 px (go cat co the do than, mieng hut mot chut) */
+        int32_t reach = (int32_t)eatReach[level] + ((fish->angle != 0U) ? 4 : 0);
+        if ((dx > reach) || (dy > reach)) { continue; }
         if (dx + dy < best) { best = dx + dy; pick = (int8_t)i; }
     }
     if (pick < 0) { return; }
@@ -1068,6 +1249,11 @@ static void CheckEating(void)
             return;
         }
         ++level;                            /* GrowStep lon dan */
+        if (tilt != 0U)                     /* dang cui: phong len va xoay ngang */
+        {
+            popAngle = tilt;
+            popTick = POP_TICKS;
+        }
     }
 }
 
@@ -1075,9 +1261,9 @@ static void CheckEating(void)
 static void FishEatBubble(void)
 {
     const Object *fish = &scene[OBJ_FISH];
-    int16_t mouthX = (int16_t)(fish->x + ((fish->flip != 0U) ? fish->w - 2 : 1));
-    int16_t mouthY = (int16_t)(fish->y + fish->h / 2);
+    int16_t mouthX, mouthY;
 
+    Mouth(fish, &mouthX, &mouthY);
     if (level == 0U)
     {
         EatBubble(MINI_FISH, (int16_t)(mouthX - 5), (int16_t)(mouthY - 5),
@@ -1164,8 +1350,6 @@ static void MoveSnail(void)
     PlaceSnail((((frame / 8U) % 2U) != 0U) ? &snailBSprite : &snailASprite);
 }
 
-static const int8_t sine[16] =
-    {0, 24, 45, 59, 64, 59, 45, 24, 0, -24, -45, -59, -64, -59, -45, -24};
 
 /* Mau cua 1 diem tren ca chinh, theo toa do trong anh goc */
 static uint16_t FishColor(int16_t col, int16_t row, uint16_t body)
@@ -1236,6 +1420,59 @@ static int16_t Margin(const Object *o)
 static uint8_t fishSrc[TFT_WIDTH + 8U];
 static int8_t fishOff[TFT_WIDTH + 8U];
 
+/* Khung bao tren man hinh cua 1 vat (gom phan du khi uon, nghieng, xoay) */
+static void Bounds(const Object *o, int16_t *x0, int16_t *y0, int16_t *x1, int16_t *y1)
+{
+    int16_t m = Margin(o);
+
+    if (o->angle == 0U)
+    {
+        *x0 = (int16_t)(o->x - 3);
+        *y0 = (int16_t)(o->y - m);
+        *x1 = (int16_t)(o->x + o->w + 3);
+        *y1 = (int16_t)(o->y + o->h + m);
+    }
+    else
+    {
+        int16_t hw = (int16_t)(HalfW(o->w, o->h, o->angle) + m + 1);
+        int16_t hh = (int16_t)(HalfH(o->w, o->h, o->angle) + m + 1);
+
+        *x0 = (int16_t)(o->x + o->w / 2 - hw);
+        *y0 = (int16_t)(o->y + o->h / 2 - hh);
+        *x1 = (int16_t)(o->x + o->w / 2 + hw + 1);
+        *y1 = (int16_t)(o->y + o->h / 2 + hh + 1);
+    }
+}
+
+/* 1 dong cua ca dang cui: voi moi diem tren man, xoay nguoc ve khung ca */
+static void DrawTiltedRow(uint8_t *line, const Object *o, int16_t x0, int16_t x1, int16_t y)
+{
+    const Sprite *s = o->sprite;
+    int16_t cx = (int16_t)(o->x + o->w / 2);
+    int16_t dy = (int16_t)(y - (o->y + o->h / 2));
+    int32_t c = cosQ[o->angle];
+    int32_t sn = (o->flip != 0U) ? sinQ[o->angle] : -sinQ[o->angle];
+    int32_t u = (x0 - cx) * c + dy * sn + 128;      /* toa do 8.8, cong dan theo cot */
+    int32_t v = -(x0 - cx) * sn + dy * c + 128;
+    int16_t x;
+
+    for (x = x0; x < x1; ++x, u += c, v -= sn)
+    {
+        int16_t col = (int16_t)((u >> 8) + o->w / 2);
+        int16_t r, src;
+
+        if ((col < 0) || (col >= o->w)) { continue; }
+        r = (int16_t)((v >> 8) + o->h / 2 - fishOff[col]);
+        if ((r < 0) || (r >= o->h)) { continue; }
+        r = (int16_t)(r * s->h / o->h);
+        src = fishSrc[col];
+        if ((s->bits[r * ((s->w + 7) / 8) + src / 8] & (0x80U >> (src % 8))) != 0U)
+        {
+            SetPixel(line, (int16_t)(x - x0), FishColor(src, r, o->color));
+        }
+    }
+}
+
 static void PrepareFish(void)
 {
     const Object *o = &scene[OBJ_FISH];
@@ -1277,6 +1514,11 @@ static void DrawRect(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
             const Sprite *s = o->sprite;
 
             if (s == NULL) { continue; }
+            if (o->angle != 0U)
+            {
+                DrawTiltedRow(line, o, x0, x1, y);
+                continue;
+            }
             row = (int16_t)(y - o->y);
             if ((row < -Margin(o)) || (row >= o->h + Margin(o))) { continue; }
             lean = (int16_t)(o->sway * (o->h - 1 - row) / o->h);
@@ -1359,14 +1601,9 @@ static void AddRect(const Object *o)
 {
     Rect n;
     uint8_t i = 0U;
-    int16_t m;
 
     if (o->sprite == NULL) { return; }
-    m = Margin(o);
-    n.x0 = (int16_t)(o->x - 3);
-    n.y0 = (int16_t)(o->y - m);
-    n.x1 = (int16_t)(o->x + o->w + 3);
-    n.y1 = (int16_t)(o->y + o->h + m);
+    Bounds(o, &n.x0, &n.y0, &n.x1, &n.y1);
     if (n.x0 < 0) { n.x0 = 0; }
     if (n.y0 < 0) { n.y0 = 0; }
     if (n.x1 > (int16_t)TFT_WIDTH) { n.x1 = TFT_WIDTH; }
@@ -1405,6 +1642,7 @@ void Aquarium_Init(void)
         scene[i].flip = 0U;
         scene[i].sway = 0;
         scene[i].wave = 0U;
+        scene[i].angle = 0U;
         shown[i] = scene[i];
     }
     Place(OBJ_ROCK, &rockSprite, 120, 82, COLOR_ROCK);
@@ -1435,6 +1673,7 @@ void Aquarium_Init(void)
     fishX = 60 * FP;
     fishY = 30 * FP;
     fishVx = fishVy = 0;
+    tilt = popTick = popAngle = fromAngle = 0U;
     pendingDrops = 0U;
     target = -1;
     lastTick = lastAction = HAL_GetTick();
@@ -1610,7 +1849,7 @@ void Aquarium_Render(void)
         /* dung yen thi khong ve lai */
         if ((n->sprite == o->sprite) && ((n->sprite == NULL) ||
             ((n->x == o->x) && (n->y == o->y) && (n->flip == o->flip) && (n->sway == o->sway) &&
-             (n->w == o->w) && (n->h == o->h) && (n->wave == o->wave) && (n->color == o->color))))
+             (n->w == o->w) && (n->h == o->h) && (n->wave == o->wave) && (n->color == o->color) && (n->angle == o->angle))))
         {
             continue;
         }
