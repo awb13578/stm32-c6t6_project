@@ -956,6 +956,28 @@ static int16_t Margin(const Object *o)
     return (o->wave != 0U) ? (int16_t)(o->h / 8) : 0;
 }
 
+/* Cot anh goc va do lech song cua tung cot ca: tinh san 1 lan moi khung,
+ * khong phai chia/nhan lai cho tung pixel khi ca phong to */
+static uint8_t fishSrc[TFT_WIDTH + 8U];
+static int8_t fishOff[TFT_WIDTH + 8U];
+
+static void PrepareFish(void)
+{
+    const Object *o = &scene[OBJ_FISH];
+    int16_t col;
+
+    if (o->sprite == NULL) { return; }
+    for (col = 0; col < o->w; ++col)
+    {
+        int16_t src = (int16_t)(col * o->sprite->w / o->w);
+        if (o->flip != 0U) { src = (int16_t)(o->sprite->w - 1 - src); }
+        fishSrc[col] = (uint8_t)src;
+        fishOff[col] = (o->wave == 0U) ? 0 :
+            (int8_t)((int32_t)sine[(src / 3 + 32 - o->wave) & 15] *
+                     (o->h / 12) * (src + 16) / (64 * 63));
+    }
+}
+
 /* Ghep 1 dong anh cua tat ca vat the roi moi gui: moi pixel chi ghi 1 lan */
 static void DrawRect(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
 {
@@ -995,25 +1017,36 @@ static void DrawRect(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
                 lean = (int16_t)(sine[(row / 4 + 16 - o->wave) & 15] * (o->h - row) * 2 / (o->h * 48));
             }
 
-            for (col = 0; col < o->w; ++col)
-            {
-                int16_t src = (int16_t)(col * s->w / o->w);
-                if (o->flip != 0U) { src = (int16_t)(s->w - 1 - src); }
+            /* chi duyet cac cot nam trong vung dang ve */
+            int16_t first = (int16_t)(x0 - o->x - lean);
+            int16_t last = (int16_t)(x1 - o->x - lean);
+            if (first < 0) { first = 0; }
+            if (last > o->w) { last = o->w; }
 
-                int16_t r = row;
-                if ((o->wave != 0U) && (s != &jellySprite) && (s != &fernSprite))
+            for (col = first; col < last; ++col)
+            {
+                int16_t src, r = row;
+
+                if (i == OBJ_FISH)
                 {
-                    /* song chay tu dau ve duoi, duoi lac manh hon dau */
-                    int32_t off = (int32_t)sine[(src / 3 + 32 - o->wave) & 15] *
-                                  (o->h / 12) * (src + 16) / (64 * 63);
-                    r = (int16_t)(r - off);
+                    src = fishSrc[col];
+                    r = (int16_t)(r - fishOff[col]);
+                }
+                else                            /* vat khac khong phong to */
+                {
+                    src = (o->flip != 0U) ? (int16_t)(s->w - 1 - col) : col;
+                    if ((o->wave != 0U) && (s != &jellySprite) && (s != &fernSprite))
+                    {
+                        int32_t off = (int32_t)sine[(src / 3 + 32 - o->wave) & 15] *
+                                      (o->h / 12) * (src + 16) / (64 * 63);
+                        r = (int16_t)(r - off);
+                    }
                 }
                 if ((r < 0) || (r >= o->h)) { continue; }
-                r = (int16_t)(r * s->h / o->h);      /* dong tuong ung trong anh goc */
+                if (o->h != s->h) { r = (int16_t)(r * s->h / o->h); }
 
                 px = (int16_t)(o->x + col + lean);
-                if ((px >= x0) && (px < x1) &&
-                    ((s->bits[r * ((s->w + 7) / 8) + src / 8] & (0x80U >> (src % 8))) != 0U))
+                if (((s->bits[r * ((s->w + 7) / 8) + src / 8] & (0x80U >> (src % 8))) != 0U))
                 {
                     uint16_t color = o->color;
 
@@ -1030,15 +1063,55 @@ static void DrawRect(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
     ST7735_EndWindow();
 }
 
-static void RedrawObject(const Object *o)
-{
-    if (o->sprite != NULL)
-    {
-        int16_t m = Margin(o);
+typedef struct { int16_t x0, y0, x1, y1; } Rect;
 
-        DrawRect((int16_t)(o->x - 3), (int16_t)(o->y - m),
-                 (int16_t)(o->x + o->w + 3), (int16_t)(o->y + o->h + m));
+static Rect rects[2 * OBJ_COUNT];
+static uint8_t rectCount;
+
+static int32_t Area(const Rect *r)
+{
+    return (int32_t)(r->x1 - r->x0) * (r->y1 - r->y0);
+}
+
+/* Them vung can ve; gop voi vung cu neu gop lai khong ton hon ve rieng */
+static void AddRect(const Object *o)
+{
+    Rect n;
+    uint8_t i = 0U;
+    int16_t m;
+
+    if (o->sprite == NULL) { return; }
+    m = Margin(o);
+    n.x0 = (int16_t)(o->x - 3);
+    n.y0 = (int16_t)(o->y - m);
+    n.x1 = (int16_t)(o->x + o->w + 3);
+    n.y1 = (int16_t)(o->y + o->h + m);
+    if (n.x0 < 0) { n.x0 = 0; }
+    if (n.y0 < 0) { n.y0 = 0; }
+    if (n.x1 > (int16_t)TFT_WIDTH) { n.x1 = TFT_WIDTH; }
+    if (n.y1 > (int16_t)TFT_HEIGHT) { n.y1 = TFT_HEIGHT; }
+    if ((n.x0 >= n.x1) || (n.y0 >= n.y1)) { return; }
+
+    while (i < rectCount)
+    {
+        Rect u = rects[i];
+
+        if (n.x0 < u.x0) { u.x0 = n.x0; }
+        if (n.y0 < u.y0) { u.y0 = n.y0; }
+        if (n.x1 > u.x1) { u.x1 = n.x1; }
+        if (n.y1 > u.y1) { u.y1 = n.y1; }
+        if (Area(&u) <= Area(&n) + Area(&rects[i]))
+        {
+            n = u;                          /* gop roi xet lai tu dau */
+            rects[i] = rects[--rectCount];
+            i = 0U;
+        }
+        else
+        {
+            ++i;
+        }
     }
+    rects[rectCount++] = n;
 }
 
 void Aquarium_Init(void)
@@ -1224,6 +1297,9 @@ void Aquarium_Render(void)
     if (dirty == 0U) { return; }
     dirty = 0U;
 
+    PrepareFish();
+    rectCount = 0U;
+
     if (first != 0U)
     {
         first = 0U;
@@ -1242,8 +1318,13 @@ void Aquarium_Render(void)
         {
             continue;
         }
-        RedrawObject(o);             /* xoa cho cu (ghep nen) */
-        RedrawObject(n);             /* ve cho moi */
+        AddRect(o);                  /* cho cu (ghep nen de xoa) */
+        AddRect(n);                  /* cho moi */
         *o = *n;
+    }
+
+    for (i = 0U; i < rectCount; ++i)
+    {
+        DrawRect(rects[i].x0, rects[i].y0, rects[i].x1, rects[i].y1);
     }
 }
