@@ -4,9 +4,15 @@
 #include <stddef.h>
 
 #define TICK_MS        50U
-#define MAX_FOOD       8U
+#define MAX_FOOD       14U          /* moi nam lai duoi day nen can nhieu cho */
 #define MAX_BUBBLES    6U
 #define MINI_FISH      2U
+#define EATERS         (MINI_FISH + 1U)   /* 2 ca nho + ca chinh */
+#define MINI_DOT_MS    5000U        /* ca nho: toi da 1 hat '.' moi 5 s */
+#define CRAVE_MS       10000U       /* khoang 10 s thi them bong bong */
+#define MAX_TEXTS      3U
+#define TEXT_TICKS     20U          /* chu hien trong 1 s */
+#define TEXT_CHANCE    20U          /* % co chu khi an */
 /* ca chinh: dau "<o" trang, than theo COLOR_FISH, duoi va vay vang */
 #define COLOR_FISH_HEAD COLOR_WHITE
 #define COLOR_FISH_TAIL COLOR_YELLOW
@@ -125,7 +131,8 @@ enum
     OBJ_FISH = OBJ_MINI + MINI_FISH,
     OBJ_FOOD,
     OBJ_BUBBLE = OBJ_FOOD + MAX_FOOD,
-    OBJ_COUNT = OBJ_BUBBLE + MAX_BUBBLES
+    OBJ_TEXT = OBJ_BUBBLE + MAX_BUBBLES,
+    OBJ_COUNT = OBJ_TEXT + MAX_TEXTS
 };
 
 static const uint8_t fishSpriteBits[] = {
@@ -430,6 +437,20 @@ static const uint8_t foodDotSpriteBits[] = {
 };
 static const Sprite foodDotSprite = {2U, 2U, foodDotSpriteBits};
 
+/* chu hien len khi an, phong 3x5 */
+static const uint8_t crunchBits[] = {
+    0xA0U, 0x00U, 0x00U, 0x80U, 0x4EU, 0xEAU, 0xCEU, 0x80U, 0xA8U, 0x8AU, 0xA8U, 0xE0U, 0x08U, 0x8AU, 0xA8U, 0xA0U, 0x0EU, 0x8EU, 0xAEU, 0xA0U,
+};
+static const Sprite crunchSprite = {27U, 5U, crunchBits};   /* "*crunch" */
+static const uint8_t yumBits[] = {
+    0x00U, 0x00U, 0xAAU, 0xE0U, 0xEAU, 0xE0U, 0x2AU, 0xA0U, 0xEEU, 0xA0U,
+};
+static const Sprite yumSprite = {11U, 5U, yumBits};   /* "yum" */
+static const uint8_t popBits[] = {
+    0xA0U, 0x00U, 0x4EU, 0xEEU, 0xAAU, 0xAAU, 0x0EU, 0xAEU, 0x08U, 0xE8U,
+};
+static const Sprite popSprite = {15U, 5U, popBits};   /* "*pop" */
+
 typedef struct
 {
     int32_t x, y, vx, vy;           /* toa do 8.8 */
@@ -467,6 +488,9 @@ static int16_t fromX, fromY, fromW, fromH;          /* diem dau animation */
 static uint8_t animTick;
 static int16_t squeezeY;
 static uint32_t lastBite;
+static uint32_t craveAt[EATERS];    /* thoi diem bat dau them bong bong */
+static uint32_t dotAt[MINI_FISH];   /* thoi diem duoc an hat '.' tiep theo */
+static uint8_t textAge[MAX_TEXTS];
 
 /* Do cao mat cat tai cot x (noi suy giua hai diem gap khuc) */
 static int16_t Ground(int16_t x)
@@ -532,6 +556,96 @@ static void AddBubble(int16_t x, int16_t y)
 
 static int32_t Abs32(int32_t v) { return (v < 0) ? -v : v; }
 
+/* Hien chu mau trang o (x, y), co the khong hien */
+static void Say(const Sprite *s, int16_t x, int16_t y)
+{
+    uint8_t i;
+
+    if (Random(100U) >= TEXT_CHANCE) { return; }
+    if (x < 0) { x = 0; }
+    if (x > (int16_t)(TFT_WIDTH - s->w)) { x = (int16_t)(TFT_WIDTH - s->w); }
+    if (y < 0) { y = 0; }
+    /* dang co chu o gan do thi thoi, tranh hai chu de len nhau */
+    for (i = 0U; i < MAX_TEXTS; ++i)
+    {
+        const Object *t = &scene[OBJ_TEXT + i];
+
+        if ((t->sprite != NULL) && (x < t->x + t->w + 2) && (t->x < x + s->w + 2) &&
+            (y < t->y + 7) && (t->y < y + 7))
+        {
+            return;
+        }
+    }
+    for (i = 0U; i < MAX_TEXTS; ++i)
+    {
+        if (scene[OBJ_TEXT + i].sprite == NULL)
+        {
+            textAge[i] = 0U;
+            Place((uint8_t)(OBJ_TEXT + i), s, x, y, COLOR_WHITE);
+            return;
+        }
+    }
+}
+
+/* Chu troi len, mo dan roi bien mat */
+static void MoveTexts(void)
+{
+    static const uint16_t fade[5] = {0xFFFFU, 0xFFFFU, 0xC618U, 0x8410U, 0x4208U};
+    uint8_t i;
+
+    for (i = 0U; i < MAX_TEXTS; ++i)
+    {
+        Object *t = &scene[OBJ_TEXT + i];
+
+        if (t->sprite == NULL) { continue; }
+        if (++textAge[i] >= TEXT_TICKS) { t->sprite = NULL; continue; }
+        if (t->y > 0) { --t->y; }
+        t->color = fade[textAge[i] / 4U];
+    }
+}
+
+/* Bong bong gan (x, y) nhat va thap hon minY; -1 = khong co */
+static int8_t NearestBubble(int16_t x, int16_t y, int16_t minY)
+{
+    int8_t found = -1;
+    int32_t best = 100000;
+    uint8_t i;
+
+    for (i = 0U; i < MAX_BUBBLES; ++i)
+    {
+        const Object *b = &scene[OBJ_BUBBLE + i];
+
+        if ((b->sprite != NULL) && (b->y >= minY))
+        {
+            int32_t d = Abs32(b->x - x) + Abs32(b->y - y);
+            if (d < best) { best = d; found = (int8_t)i; }
+        }
+    }
+    return found;
+}
+
+/* Ca thu 'who' dang them va mieng o trong hop (x0,y0)-(x1,y1) thi nuot 1 bong */
+static void EatBubble(uint8_t who, int16_t x0, int16_t y0, int16_t x1, int16_t y1)
+{
+    uint32_t now = HAL_GetTick();
+    uint8_t i;
+
+    if ((int32_t)(now - craveAt[who]) < 0) { return; }
+    for (i = 0U; i < MAX_BUBBLES; ++i)
+    {
+        Object *b = &scene[OBJ_BUBBLE + i];
+
+        if ((b->sprite != NULL) && (b->x + 2 >= x0) && (b->x + 2 <= x1) &&
+            (b->y + 2 >= y0) && (b->y + 2 <= y1))
+        {
+            b->sprite = NULL;
+            craveAt[who] = now + CRAVE_MS - 1000U + Random(2000U);
+            Say(&popSprite, (int16_t)(b->x - 5), (int16_t)(b->y - 6));
+            return;
+        }
+    }
+}
+
 static void NewGoal(uint32_t now)
 {
     goalX = (int16_t)Random(TFT_WIDTH - fishW[level] + 1U);
@@ -550,7 +664,7 @@ static void PlaceFish(void)
 static void ClampFish(void)
 {
     int32_t maxX = (int32_t)((int16_t)TFT_WIDTH - curW) * FP;
-    int32_t maxY = (int32_t)(100 - curH) * FP;
+    int32_t maxY = (int32_t)((int16_t)TFT_HEIGHT - curH) * FP;   /* xuong duoc toi cat */
 
     if (fishX < 0) { fishX = 0; }
     if (fishX > maxX) { fishX = maxX; }
@@ -583,7 +697,7 @@ static void MoveFish(uint32_t now)
     /* giu muc tieu cu toi khi hat do bi an hoac roi qua thap, neu khong
      * hai hat cach deu se thay nhau "gan nhat" lam ca quay qua quay lai */
     if ((target >= 0) &&
-        ((scene[OBJ_FOOD + target].sprite == NULL) || (scene[OBJ_FOOD + target].y > 90)))
+        (scene[OBJ_FOOD + target].sprite == NULL))
     {
         target = -1;
     }
@@ -592,7 +706,7 @@ static void MoveFish(uint32_t now)
         for (i = 0U; i < MAX_FOOD; ++i)
         {
             const Object *f = &scene[OBJ_FOOD + i];
-            if ((f->sprite != NULL) && (f->y <= 90))
+            if (f->sprite != NULL)
             {
                 int32_t d = Abs32(f->x - (x + fishW[level] / 2)) +
                             Abs32(f->y - (fishY / FP + fishH[level] / 2));
@@ -601,10 +715,17 @@ static void MoveFish(uint32_t now)
         }
     }
 
-    if (target >= 0)
+    /* muc tieu: hat moi truoc, khong co moi thi toi bong bong dang them */
+    const Object *f = (target >= 0) ? &scene[OBJ_FOOD + target] : NULL;
+    if ((f == NULL) && ((int32_t)(now - craveAt[MINI_FISH]) >= 0))
     {
-        const Object *f = &scene[OBJ_FOOD + target];
+        int8_t b = NearestBubble((int16_t)(x + fishW[level] / 2),
+                                 (int16_t)(fishY / FP + fishH[level] / 2), 10);
+        if (b >= 0) { f = &scene[OBJ_BUBBLE + b]; }
+    }
 
+    if (f != NULL)
+    {
         if (f->x < 48) { fish->flip = 0U; }
         else if (f->x > 111) { fish->flip = 1U; }
         else if (f->x > x + (2 * fishW[level]) / 3) { fish->flip = 1U; }
@@ -641,7 +762,7 @@ static void MoveFish(uint32_t now)
     GrowStep();
     ClampFish();
 
-    if (target < 0)
+    if (f == NULL)
     {
         if (fishVx > 24) { fish->flip = 1U; }
         else if (fishVx < -24) { fish->flip = 0U; }
@@ -662,9 +783,6 @@ static void StartAnim(uint8_t phase)
 
 static void StartSqueeze(void)
 {
-    uint8_t i;
-
-    for (i = 0U; i < MAX_FOOD; ++i) { scene[OBJ_FOOD + i].sprite = NULL; }
     target = -1;
     StartAnim(FISH_SWELL);
 
@@ -702,7 +820,27 @@ static void MiniGoal(MiniFish *m)
     m->ticks = (uint16_t)(40U + Random(100U));      /* 2..7 s */
 }
 
-/* Hai ca nho boi ngau nhien, khong tranh moi */
+/* Hat '.' gan (x, y) nhat; -1 = khong co */
+static int8_t NearestDot(int16_t x, int16_t y)
+{
+    int8_t found = -1;
+    int32_t best = 100000;
+    uint8_t i;
+
+    for (i = 0U; i < MAX_FOOD; ++i)
+    {
+        const Object *f = &scene[OBJ_FOOD + i];
+
+        if (f->sprite == &foodDotSprite)
+        {
+            int32_t d = Abs32(f->x - x) + Abs32(f->y - y);
+            if (d < best) { best = d; found = (int8_t)i; }
+        }
+    }
+    return found;
+}
+
+/* Hai ca nho boi ngau nhien; chi an hat '.' va bong bong */
 static void MoveMiniFish(void)
 {
     static const Sprite *const look[MINI_FISH][2] =
@@ -714,16 +852,42 @@ static void MoveMiniFish(void)
     {
         MiniFish *m = &mini[i];
         Object *o = &scene[OBJ_MINI + i];
+        uint32_t now = HAL_GetTick();
+        int16_t cx = (int16_t)(m->x / FP + look[i][0]->w / 2);
+        int16_t cy = (int16_t)(m->y / FP + 4);
+        const Object *prey = NULL;
+        int8_t k;
+
+        if ((int32_t)(now - dotAt[i]) >= 0)
+        {
+            k = NearestDot(cx, cy);
+            if (k >= 0) { prey = &scene[OBJ_FOOD + k]; }
+        }
+        if ((prey == NULL) && ((int32_t)(now - craveAt[i]) >= 0))
+        {
+            k = NearestBubble(cx, cy, 0);
+            if (k >= 0) { prey = &scene[OBJ_BUBBLE + k]; }
+        }
+        if (prey != NULL)
+        {
+            if (prey->x > cx + 4) { o->flip = 1U; }
+            else if (prey->x < cx - 4) { o->flip = 0U; }
+            m->goalX = (int16_t)(prey->x - ((o->flip != 0U) ? look[i][0]->w - 1 : 0));
+            m->goalY = (int16_t)(prey->y - 3);
+            m->speed = 384;                         /* 30 px/s */
+            m->ticks = 2U;
+        }
+
         int32_t dx = m->goalX * FP - m->x;
         int32_t dy = m->goalY * FP - m->y;
         int32_t scale = (Abs32(dx) > Abs32(dy)) ? Abs32(dx) : Abs32(dy);
 
-        if ((m->ticks == 0U) || (scale < 3 * FP))
+        if ((prey == NULL) && ((m->ticks == 0U) || (scale < 3 * FP)))
         {
             MiniGoal(m);
             continue;
         }
-        --m->ticks;
+        if (m->ticks > 0U) { --m->ticks; }
         if (scale < 8 * FP) { scale = 8 * FP; }     /* giam toc khi toi noi */
 
         m->vx += ((int32_t)((int64_t)dx * m->speed / scale) - m->vx) / 6;
@@ -732,11 +896,39 @@ static void MoveMiniFish(void)
         m->y += m->vy;
 
         /* nguong tranh quay dau lien tuc khi gan nhu boi thang dung */
-        if (m->vx > 24) { o->flip = 1U; }
-        else if (m->vx < -24) { o->flip = 0U; }
+        if (prey == NULL)
+        {
+            if (m->vx > 24) { o->flip = 1U; }
+            else if (m->vx < -24) { o->flip = 0U; }
+        }
 
         Place((uint8_t)(OBJ_MINI + i), look[i][((frame / 4U) + i) % 2U],
               (int16_t)(m->x / FP), (int16_t)(m->y / FP), color[i]);
+
+        /* mieng cham moi / bong bong thi an */
+        {
+            int16_t mx = (int16_t)(o->x + ((o->flip != 0U) ? o->w - 1 : 0));
+            int16_t my = (int16_t)(o->y + 4);
+
+            if ((int32_t)(now - dotAt[i]) >= 0)
+            {
+                for (k = 0; k < (int8_t)MAX_FOOD; ++k)
+                {
+                    Object *d = &scene[OBJ_FOOD + k];
+
+                    if ((d->sprite == &foodDotSprite) && (Abs32(d->x - mx) <= 4) &&
+                        (Abs32(d->y - my) <= 4))
+                    {
+                        d->sprite = NULL;
+                        dotAt[i] = now + MINI_DOT_MS;
+                        Say((Random(2U) != 0U) ? &crunchSprite : &yumSprite,
+                            (int16_t)(mx - 8), (int16_t)(my - 11));
+                        break;
+                    }
+                }
+            }
+            EatBubble(i, (int16_t)(mx - 4), (int16_t)(my - 4), (int16_t)(mx + 4), (int16_t)(my + 4));
+        }
     }
 }
 
@@ -801,6 +993,8 @@ static void CheckEating(void)
         f->sprite = NULL;
         if (target == (int8_t)i) { target = -1; }
         lastBite = HAL_GetTick();
+        Say((Random(2U) != 0U) ? &crunchSprite : &yumSprite,
+            (int16_t)(mouthX - 8), (int16_t)(mouthY - 14));
         AddBubble((int16_t)(mouthX - 2), (int16_t)(mouthY - 6));
         if (++eaten >= FOOD_PER_LEVEL)
         {
@@ -812,6 +1006,25 @@ static void CheckEating(void)
             }
             ++level;                        /* GrowStep lon dan */
         }
+    }
+}
+
+/* Ca chinh nuot bong bong khi dang them */
+static void FishEatBubble(void)
+{
+    const Object *fish = &scene[OBJ_FISH];
+    int16_t mouthX = (int16_t)(fish->x + ((fish->flip != 0U) ? fish->w - 2 : 1));
+    int16_t mouthY = (int16_t)(fish->y + fish->h / 2);
+
+    if (level == 0U)
+    {
+        EatBubble(MINI_FISH, (int16_t)(mouthX - 5), (int16_t)(mouthY - 5),
+                  (int16_t)(mouthX + 5), (int16_t)(mouthY + 5));
+    }
+    else
+    {
+        EatBubble(MINI_FISH, fish->x, fish->y,
+                  (int16_t)(fish->x + fish->w), (int16_t)(fish->y + fish->h));
     }
 }
 
@@ -1152,6 +1365,8 @@ void Aquarium_Init(void)
         MiniGoal(&mini[i]);
     }
 
+    for (i = 0U; i < EATERS; ++i) { craveAt[i] = HAL_GetTick() + CRAVE_MS + i * 700U; }
+    for (i = 0U; i < MINI_FISH; ++i) { dotAt[i] = HAL_GetTick(); }
     level = eaten = squeezed = 0U;
     curW = fishW[0];
     curH = fishH[0];
@@ -1200,8 +1415,14 @@ void Aquarium_Update(void)
     }
     else if ((now - lastAction) >= 30000U)
     {
+        uint8_t left = 0U;
+
         lastAction = now;
-        AddFood(2U);
+        for (i = 0U; i < MAX_FOOD; ++i)
+        {
+            if (scene[OBJ_FOOD + i].sprite != NULL) { ++left; }
+        }
+        if (left < 4U) { AddFood(2U); }     /* day con nhieu moi thi thoi */
     }
 
     for (i = 0U; i < MAX_FOOD; ++i)
@@ -1209,9 +1430,14 @@ void Aquarium_Update(void)
         Object *f = &scene[OBJ_FOOD + i];
         if (f->sprite != NULL)
         {
-            foodY[i] += 154;                                /* 12 px/s */
-            f->y = (int16_t)(foodY[i] / FP);
-            if (f->y >= Ground(f->x) - 2) { f->sprite = NULL; }   /* cham cat */
+            int16_t rest = (int16_t)(Ground(f->x) - f->h + 1);
+
+            if (f->y < rest)                                /* con dang roi */
+            {
+                foodY[i] += 154;                            /* 12 px/s */
+                f->y = (int16_t)(foodY[i] / FP);
+                if (f->y > rest) { f->y = rest; }
+            }
         }
     }
 
@@ -1242,6 +1468,7 @@ void Aquarium_Update(void)
     /* duong xi doi pha moi 200 ms, mot chu ky 3,2 s */
     scene[OBJ_FERN].wave = (uint8_t)(1U + (frame / 4U) % 16U);
 
+    MoveTexts();
     MoveSnail();
     MoveMiniFish();
 
@@ -1284,6 +1511,7 @@ void Aquarium_Update(void)
         }
         MoveFish(now);
         CheckEating();
+        FishEatBubble();
     }
 
     /* dang nhai thi mieng doi qua lai moi 200 ms; than uon moi 100 ms */
@@ -1320,7 +1548,7 @@ void Aquarium_Render(void)
         /* dung yen thi khong ve lai */
         if ((n->sprite == o->sprite) && ((n->sprite == NULL) ||
             ((n->x == o->x) && (n->y == o->y) && (n->flip == o->flip) && (n->sway == o->sway) &&
-             (n->w == o->w) && (n->h == o->h) && (n->wave == o->wave))))
+             (n->w == o->w) && (n->h == o->h) && (n->wave == o->wave) && (n->color == o->color))))
         {
             continue;
         }
