@@ -45,6 +45,26 @@
 #define POP_TICKS      10U          /* dang cui ma lon len: phong + xoay ngang 0,5 s */
 #define BITE_HOLD_MS   200U         /* cui an xong giu nguyen dang 0,2 s */
 #define TURN_DELAY_MS  150U         /* ngang nguoi roi 0,15 s moi duoc quay dau */
+/* doan duong bo duoi day (cua, sen) */
+#define WALK_L         0
+#define WALK_R         ((int16_t)TFT_WIDTH)
+#define ROCK_X         120
+#define ROCK_Y         82
+#define CRAB_MIN       WALK_L
+#define CRAB_MAX       ((int16_t)(WALK_R - 38))   /* cuoi dai: tren doc phai */
+#define CRAB_OFF_ROCK  86                         /* qua day la da xuong het da */
+enum { ROUTE_SAND, ROUTE_TOP, ROUTE_MID };   /* cat / vien quanh dinh da / giua da */
+#define MID_DROP       16                         /* loi giua thap hon vien da */
+#define CRAB_TICKS     3U                         /* cua: 1 px moi 150 ms */
+#define SNAIL_TICKS    12U                        /* sen: 1 px moi 600 ms */
+#define CLIMB_PERCENT  50U                        /* toc do leo da so voi di thuong */
+#define FALL_LAND      8U                         /* nhip roi */
+#define FALL_UP        (FALL_LAND + 60U)          /* nam ngua 3 s */
+#define FALL_END       (FALL_UP + 4U)             /* bat day */
+#define CRAB_FALL_CX   125                        /* xuong suon trai toi day thi truot chan */
+#define ROT_W          24
+#define ROT_H          18
+#define ROT_PIVOT      12                         /* giua day sen trong khung xoay */
 #define SQUEEZE_Y_MAX  34           /* bi ep van nam tren mat cat */
 
 enum { FISH_NORMAL, FISH_SWELL, FISH_SQUEEZE, FISH_SHRINK };
@@ -137,6 +157,7 @@ typedef struct
     uint8_t wave;                   /* pha uon luon cua than, 0 = khong uon */
     int8_t sway;                    /* do nghieng phan ngon (cay, co) */
     uint8_t angle;                  /* ca chinh: nac cui dau, 0 = nam ngang */
+    uint8_t vflip;                  /* cua: nam ngua */
 } Object;
 
 enum
@@ -411,12 +432,13 @@ static const uint8_t crab30BSpriteBits[] = {
     0x00U, 0x00U, 0x30U, 0x40U, 0x00U, 0x00U, 0x00U, 0x70U, 0x00U, 0x00U,
 };
 static const Sprite crab30BSprite = {33U, 24U, crab30BSpriteBits};
-typedef struct { const Sprite *sprite; uint8_t ax, ay; } CrabPose;
+/* ax, ay = diem giua hai hang chan; (lx,ly), (rx,ry) = dau 2 chan ngoai cung */
+typedef struct { const Sprite *sprite; uint8_t ax, ay, lx, ly, rx, ry; } CrabPose;
 static const CrabPose crabPose[4][2] = {
-    {{&crab0ASprite, 18, 15}, {&crab0BSprite, 18, 15}},
-    {{&crab10ASprite, 16, 17}, {&crab10BSprite, 16, 17}},
-    {{&crab20ASprite, 14, 19}, {&crab20BSprite, 14, 19}},
-    {{&crab30ASprite, 10, 20}, {&crab30BSprite, 10, 20}},
+    {{&crab0ASprite, 18, 15, 9, 14, 27, 14}, {&crab0BSprite, 18, 15, 10, 14, 27, 14}},
+    {{&crab10ASprite, 16, 17, 8, 15, 26, 18}, {&crab10BSprite, 16, 17, 8, 15, 25, 17}},
+    {{&crab20ASprite, 14, 19, 5, 15, 22, 21}, {&crab20BSprite, 14, 19, 6, 15, 22, 21}},
+    {{&crab30ASprite, 10, 20, 4, 15, 19, 24}, {&crab30BSprite, 10, 20, 4, 15, 18, 23}},
 };
 /* hai ca nho: vien day 2 px, ben trong trong suot, moi con 2 nhip duoi */
 static const uint8_t miniA0SpriteBits[] = {
@@ -494,6 +516,12 @@ static uint32_t goalUntil, lastTick, lastAction;
 static uint32_t rng = 0x2F6E2B1U;
 static uint32_t frame;
 static int16_t jellyX, jellyGoal, crabX, crabGoal;
+static uint8_t crabOnRock;              /* dang trang qua tang da */
+static int16_t crabY, snailY;             /* do cao dang ve, doi tu tu */
+static uint8_t snailOnRock, snailNearRock; /* sen: dang chon loi nao */
+static uint8_t crabFall;                  /* 0 = binh thuong, > 0 = dang nga */
+static uint16_t crabPace, snailPace;      /* cong don de ra nhip buoc le */
+static int16_t fallY;
 static int16_t snailX;
 static int8_t snailDir;
 static int32_t foodY[MAX_FOOD], bubbleY[MAX_BUBBLES];
@@ -1359,6 +1387,113 @@ static void FishEatBubble(void)
     }
 }
 
+/* Mat de bo tai cot x: cat, hoac lung da neu onRock */
+static int16_t Surface(int16_t x, uint8_t route)
+{
+    int16_t ground = Ground(x);
+    int16_t col = (int16_t)(x - ROCK_X);
+    int16_t row;
+
+    if ((route == ROUTE_SAND) || (col < 0) || (col >= (int16_t)rockSprite.w)) { return ground; }
+    for (row = 0; row < (int16_t)rockSprite.h; ++row)
+    {
+        if ((rockSprite.bits[row * ((rockSprite.w + 7) / 8) + col / 8] & (0x80U >> (col % 8))) != 0U)
+        {
+            int16_t y = (int16_t)(ROCK_Y + row + ((route == ROUTE_MID) ? MID_DROP : 0));
+
+            return (y < ground) ? y : ground;
+        }
+    }
+    return ground;
+}
+
+/* Leo len thi nhich tung chut cho do giat; xuong thi bam mat ngay, khong lo lung */
+static int16_t Glide(int16_t from, int16_t to, int16_t step)
+{
+    if (to < from - step) { return (int16_t)(from - step); }
+    return to;
+}
+
+/* y de ca 2 chan deu cham (khong chan nao lo lung); *gap = do chenh 2 chan */
+static int16_t CrabFit(const CrabPose *p, int16_t cx, uint8_t flip, int16_t *gap)
+{
+    int16_t w = p->sprite->w;
+    int16_t x = (int16_t)(cx - ((flip != 0U) ? w - 1 - p->ax : p->ax));
+    int16_t l = (int16_t)(Surface((int16_t)(x + ((flip != 0U) ? w - 1 - p->lx : p->lx)), crabOnRock) - p->ly);
+    int16_t r = (int16_t)(Surface((int16_t)(x + ((flip != 0U) ? w - 1 - p->rx : p->rx)), crabOnRock) - p->ry);
+
+    *gap = (int16_t)((l > r) ? l - r : r - l);
+    return (int16_t)(((l > r) ? l : r) + 1);        /* bam vao mat 1 pixel */
+}
+
+/* Dat cua: thu moi goc nghieng, lay dang ca 2 chan sat mat bo nhat.
+ * Cang va mai khong tinh, nen khong bi doi ca con len khi cham suon doc */
+static void PlaceCrab(uint8_t step)
+{
+    int16_t cx = (int16_t)(crabX + 19);
+    int16_t best = 1000, gapA, gapB, y;
+    uint8_t angle = 0U, flip = 0U, a, f;
+    const CrabPose *pose;
+
+    for (a = 0U; a < 4U; ++a)
+    {
+        for (f = 0U; f < 2U; ++f)
+        {
+            /* xet ca 2 nhip chan de goc khong nhay qua lai khi buoc */
+            (void)CrabFit(&crabPose[a][0], cx, f, &gapA);
+            (void)CrabFit(&crabPose[a][1], cx, f, &gapB);
+            if (gapB > gapA) { gapA = gapB; }
+            if (gapA < best) { best = gapA; angle = a; flip = f; }
+        }
+    }
+    y = 0;
+    if (crabOnRock == ROUTE_TOP)        /* than bam theo vien, nghieng theo suon */
+    {
+        int16_t d = (int16_t)(Surface((int16_t)(cx + 6), ROUTE_TOP) -
+                              Surface((int16_t)(cx - 6), ROUTE_TOP));
+
+        flip = (uint8_t)(d < 0);
+        d = (int16_t)((Abs32(d) + 1) / 3);
+        angle = (uint8_t)((d > 3) ? 3 : d);
+    }
+    pose = &crabPose[angle][step];
+    if (crabOnRock == ROUTE_TOP)
+    {
+        y = (int16_t)((Surface((int16_t)(cx - 4), ROUTE_TOP) + 2 * Surface(cx, ROUTE_TOP) +
+                       Surface((int16_t)(cx + 4), ROUTE_TOP)) / 4 + 3 - pose->ay);
+    }
+    else
+    {
+        y = CrabFit(pose, cx, flip, &gapA);
+    }
+    /* truot theo diem giua 2 chan (ay), vi moi dang anh cao mot khac */
+    crabY = (crabOnRock != 0U) ? Glide(crabY, (int16_t)(y + pose->ay), 3) : (int16_t)(y + pose->ay);
+    y = (int16_t)(crabY - pose->ay);
+    Place(OBJ_CRAB, pose->sprite,
+          (int16_t)(cx - ((flip != 0U) ? pose->sprite->w - 1 - pose->ax : pose->ax)),
+          y, COLOR_CRAB);
+    scene[OBJ_CRAB].flip = flip;
+}
+
+/* Cua chon diem den moi. Da chi leo duoc tu doc ben phai: dang o do ma di
+ * sang trai thi trang qua da va di han xuong ben kia, khong dung tren da */
+static void NewCrabGoal(void)
+{
+    if (crabX >= CRAB_MAX)
+    {
+        crabOnRock = (uint8_t)((Random(2U) != 0U) ? ROUTE_TOP : ROUTE_MID);
+        crabGoal = (int16_t)(CRAB_MIN + (int16_t)Random(CRAB_OFF_ROCK - CRAB_MIN));
+    }
+    else if (Random(2U) == 0U)
+    {
+        crabGoal = CRAB_MAX;                /* thinh thoang len doc de leo da */
+    }
+    else
+    {
+        crabGoal = (int16_t)(CRAB_MIN + (int16_t)Random((uint32_t)(CRAB_MAX - CRAB_MIN + 1)));
+    }
+}
+
 /* Vi tri y de anh (khong meo) ha xuong toi khi diem thap nhat cham cat */
 static int16_t RestY(const Sprite *s, int16_t x, uint8_t flip)
 {
@@ -1369,7 +1504,6 @@ static int16_t RestY(const Sprite *s, int16_t x, uint8_t flip)
     {
         int16_t src = (flip != 0U) ? (int16_t)(s->w - 1 - col) : col;
 
-        /* tim diem anh thap nhat cua cot nay */
         for (row = (int16_t)(s->h - 1); row >= 0; --row)
         {
             if ((s->bits[row * ((s->w + 7) / 8) + src / 8] & (0x80U >> (src % 8))) != 0U)
@@ -1380,38 +1514,173 @@ static int16_t RestY(const Sprite *s, int16_t x, uint8_t flip)
             }
         }
     }
-    return (int16_t)(best + 1);                     /* bam vao cat 1 pixel */
+    return (int16_t)(best + 1);
 }
 
-/* Dat cua len mat cat: ca than xoay theo do doc, giu nguyen dang */
-static void PlaceCrab(uint8_t step)
+/* y de con cua nam ngua (anh lat doc) cham cat */
+static int16_t BackY(const Sprite *s, int16_t x)
 {
-    int16_t cx = (int16_t)(crabX + 19);
-    int16_t slope = (int16_t)(Ground((int16_t)(cx + 9)) - Ground((int16_t)(cx - 9)));
-    uint8_t flip = (uint8_t)(slope < 0);        /* ben phai cao hon */
-    uint8_t angle = (uint8_t)((((flip != 0U) ? -slope : slope) + 1) / 3);
-    const CrabPose *pose;
-    int16_t x;
+    int16_t best = (int16_t)TFT_HEIGHT;
+    int16_t col, row;
 
-    if (angle > 3U) { angle = 3U; }
-    pose = &crabPose[angle][step];
-    x = (int16_t)(cx - ((flip != 0U) ? pose->sprite->w - 1 - pose->ax : pose->ax));
+    for (col = 0; col < s->w; ++col)
+    {
+        for (row = 0; row < s->h; ++row)
+        {
+            if ((s->bits[row * ((s->w + 7) / 8) + col / 8] & (0x80U >> (col % 8))) != 0U)
+            {
+                int16_t y = (int16_t)(Ground((int16_t)(x + col)) - (s->h - 1 - row) + 1);
 
-    Place(OBJ_CRAB, pose->sprite, x, RestY(pose->sprite, x, flip), COLOR_CRAB);
-    scene[OBJ_CRAB].flip = flip;
+                if (y < best) { best = y; }
+                break;
+            }
+        }
+    }
+    return best;
 }
 
-/* Dat oc len cat; than dai 14, vo nam phia duoi (sau) cua than */
+/* Truot chan: lon xuong cat, nam ngua ngoe nguay 3 s roi bat day di tiep */
+static void FallCrab(void)
+{
+    const Sprite *s = crabPose[0][(crabFall / 2U) % 2U].sprite;
+    Object *o = &scene[OBJ_CRAB];
+    int16_t x, y, rest;
+
+    ++crabFall;
+    if ((crabFall <= FALL_LAND) && (crabX > CRAB_MIN + 1)) { crabX = (int16_t)(crabX - 2); }   /* vang ra khoi da */
+    x = (int16_t)(crabX + 1);
+    rest = BackY(s, x);
+    if (crabFall <= FALL_LAND)
+    {
+        fallY = (int16_t)(fallY + crabFall);                /* roi nhanh dan */
+        if (fallY > rest) { fallY = rest; }
+        y = fallY;
+    }
+    else if (crabFall <= FALL_UP)
+    {
+        y = rest;
+        x = (int16_t)(x + (((crabFall / 3U) % 2U) != 0U ? 1 : -1));     /* lac lu */
+    }
+    else
+    {
+        /* lat lai, nay len mot cai */
+        y = (int16_t)(RestY(s, x, 0U) - 2 * (int16_t)(FALL_END - crabFall));
+    }
+    Place(OBJ_CRAB, s, x, y, COLOR_CRAB);
+    o->flip = 0U;
+    o->vflip = (uint8_t)((crabFall >= 3U) && (crabFall <= FALL_UP));
+    if (crabFall >= FALL_END)
+    {
+        crabFall = 0U;
+        crabY = (int16_t)(y + crabPose[0][0].ay);
+        PlaceCrab(0U);
+    }
+}
+
+/* Den luot buoc chua: di thuong cu 'ticks' nhip 1 buoc, leo da thi thua hon */
+static uint8_t StepDue(uint16_t *pace, uint16_t ticks, uint8_t climbing)
+{
+    *pace = (uint16_t)(*pace + ((climbing != 0U) ? CLIMB_PERCENT : 100U));
+    if (*pace < ticks * 100U) { return 0U; }
+    *pace = (uint16_t)(*pace - ticks * 100U);
+    return 1U;
+}
+
+static void MoveCrab(void)
+{
+    if (crabFall != 0U) { FallCrab(); return; }
+
+    if ((crabX == crabGoal) && (Random(40U) == 0U)) { NewCrabGoal(); }
+    if ((crabX == crabGoal) || (StepDue(&crabPace, CRAB_TICKS, crabOnRock) == 0U)) { return; }
+
+    crabX = (int16_t)(crabX + ((crabGoal > crabX) ? 1 : -1));
+    if ((crabOnRock != 0U) && (crabX + 19 <= CRAB_FALL_CX) && (crabGoal < crabX))
+    {
+        crabOnRock = 0U;                    /* chi xay ra o suon trai */
+        crabFall = 1U;
+        fallY = scene[OBJ_CRAB].y;
+        return;
+    }
+    PlaceCrab((uint8_t)((crabX / 3) % 2 != 0));
+}
+
+/* Anh sen sau khi xoay: 2 bo dem thay phien nhau, doi bo thi con tro anh doi
+ * nen Render biet ma ve lai. [bo][0] = than, [bo][1] = vo */
+static uint8_t rotBits[2][2][ROT_H * (ROT_W / 8)];
+static const Sprite rotSprite[2][2] = {
+    {{ROT_W, ROT_H, rotBits[0][0]}, {ROT_W, ROT_H, rotBits[0][1]}},
+    {{ROT_W, ROT_H, rotBits[1][0]}, {ROT_W, ROT_H, rotBits[1][1]}},
+};
+static uint8_t rotBank;
+static int8_t snailTurn;                    /* nac xoay co dau, moi nac 3 do */
+static uint32_t rotKey;
+
+/* Xoay anh src (lech ox cot so voi mep trai sen) quanh giua day sen */
+static void Rotate(uint8_t *dst, const Sprite *src, int16_t ox, uint8_t flip, int8_t turn)
+{
+    int32_t c = cosQ[(turn < 0) ? -turn : turn];
+    int32_t sn = (turn < 0) ? -sinQ[-turn] : sinQ[turn];
+    int16_t x, y;
+
+    memset(dst, 0, ROT_H * (ROT_W / 8));
+    for (y = 0; y < ROT_H; ++y)
+    {
+        for (x = 0; x < ROT_W; ++x)
+        {
+            int32_t dx = x - ROT_PIVOT, dy = y - ROT_PIVOT;
+            int32_t u = (dx * c + dy * sn + 128 + 64 * 256) / 256 - 64;
+            int32_t v = (dy * c - dx * sn + 128 + 64 * 256) / 256 - 64;
+            int32_t col = u + 7 - ox;           /* toa do trong anh goc */
+            int32_t row = v + 9;
+
+            if ((col < 0) || (col >= src->w) || (row < 0) || (row >= src->h)) { continue; }
+            if (flip != 0U) { col = src->w - 1 - col; }
+            if ((src->bits[row * ((src->w + 7) / 8) + col / 8] & (0x80U >> (col % 8))) != 0U)
+            {
+                dst[y * (ROT_W / 8) + x / 8] |= (uint8_t)(0x80U >> (x % 8));
+            }
+        }
+    }
+}
+
+/* Dat oc len mat bo, nghieng than theo do doc; vo nam phia sau than */
 static void PlaceSnail(const Sprite *body)
 {
-    int16_t ground = Ground((int16_t)(snailX + 7));
+    int16_t left = (int16_t)(snailX + 2), right = (int16_t)(snailX + 11);
     uint8_t flip = (uint8_t)(snailDir < 0);
+    uint8_t near = (uint8_t)((Surface(left, ROUTE_TOP) != Ground(left)) ||
+                             (Surface(right, ROUTE_TOP) != Ground(right)));
 
-    Place(OBJ_SNAIL_BODY, body, snailX, (int16_t)(ground - 8), COLOR_SNAIL);
-    Place(OBJ_SNAIL, &shellSprite, (int16_t)(snailX + ((flip != 0U) ? 4 : 1)),
-          (int16_t)(ground - 8), COLOR_SHELL);
-    scene[OBJ_SNAIL_BODY].flip = flip;
-    scene[OBJ_SNAIL].flip = flip;
+    /* vua roi tang da (cac loi cao bang nhau nen doi khong bi nhay):
+     * boc tham loi cho lan toi */
+    if ((near == 0U) && (snailNearRock != 0U)) { snailOnRock = (uint8_t)Random(3U); }
+    snailNearRock = near;
+
+    int16_t a = Surface(left, snailOnRock);
+    int16_t b = Surface(right, snailOnRock);
+    int16_t d = (int16_t)(b - a);
+    int8_t want = 0;
+
+    while ((want < (int8_t)TILT_MAX) && (Abs32(d) * cosQ[want] > 9 * sinQ[want])) { ++want; }
+    if (d < 0) { want = (int8_t)-want; }
+    if (snailTurn < want) { ++snailTurn; }              /* xoay tu tu */
+    else if (snailTurn > want) { --snailTurn; }
+
+    snailY = Glide(snailY, Surface((int16_t)(snailX + 7), snailOnRock), 2);
+
+    uint32_t key = (uint32_t)(uintptr_t)body * 128U + (uint32_t)(snailTurn + 32) * 2U + flip;
+    if (key != rotKey)
+    {
+        rotKey = key;
+        rotBank ^= 1U;
+        Rotate(rotBits[rotBank][0], body, 0, flip, snailTurn);
+        Rotate(rotBits[rotBank][1], &shellSprite, (flip != 0U) ? 4 : 1, flip, snailTurn);
+    }
+
+    int16_t x = (int16_t)(snailX + 7 - ROT_PIVOT);
+    int16_t y = (int16_t)(snailY + 1 - ROT_PIVOT);
+    Place(OBJ_SNAIL_BODY, &rotSprite[rotBank][0], x, y, COLOR_SNAIL);
+    Place(OBJ_SNAIL, &rotSprite[rotBank][1], x, y, COLOR_SHELL);
 }
 
 /* Chu ky 20 s: rut vao vo 3 s, sau do tho dau bo qua bo lai, rau ngo nguay */
@@ -1424,10 +1693,11 @@ static void MoveSnail(void)
         PlaceSnail(&snailHidSprite);
         return;
     }
-    if ((frame % 12U) == 0U)                                /* ~1,7 px/s */
+    if (StepDue(&snailPace, SNAIL_TICKS, (uint8_t)((snailNearRock != 0U) &&
+                (snailOnRock != ROUTE_SAND))) != 0U)
     {
-        if (snailX >= 22) { snailDir = -1; }
-        if (snailX <= 1) { snailDir = 1; }
+        if (snailX >= WALK_R - (int16_t)snailASprite.w) { snailDir = -1; }
+        if (snailX <= WALK_L) { snailDir = 1; }
         snailX = (int16_t)(snailX + snailDir);
     }
     PlaceSnail((((frame / 8U) % 2U) != 0U) ? &snailBSprite : &snailASprite);
@@ -1805,6 +2075,7 @@ static void DrawRect(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
                 }
                 if ((r < 0) || (r >= o->h)) { continue; }
                 if (o->h != s->h) { r = (int16_t)(r * s->h / o->h); }
+                if (o->vflip != 0U) { r = (int16_t)(s->h - 1 - r); }
 
                 px = (int16_t)(o->x + col + lean);
                 if (((s->bits[r * ((s->w + 7) / 8) + src / 8] & (0x80U >> (src % 8))) != 0U))
@@ -1981,19 +2252,28 @@ void Aquarium_Init(void)
         scene[i].sway = 0;
         scene[i].wave = 0U;
         scene[i].angle = 0U;
+        scene[i].vflip = 0U;
         shown[i] = scene[i];
     }
     for (i = 0U; i < MAX_BURSTS; ++i) { burst[i].age = BURST_TICKS + 1U; }
-    Place(OBJ_ROCK, &rockSprite, 120, 82, COLOR_ROCK);
-    Place(OBJ_ROCK_LINE, &rockLineSprite, 120, 82, COLOR_ROCK_LINE);
+    Place(OBJ_ROCK, &rockSprite, ROCK_X, ROCK_Y, COLOR_ROCK);
+    Place(OBJ_ROCK_LINE, &rockLineSprite, ROCK_X, ROCK_Y, COLOR_ROCK_LINE);
     Place(OBJ_GRASS_M, &grassMSprite, 32, 95, COLOR_GRASS);
     Place(OBJ_GRASS_R, &grassRSprite, 143, 79, COLOR_GRASS);
     Place(OBJ_FERN, &fernSprite, 13, 77, COLOR_FERN);
     snailX = 3;
     snailDir = 1;
+    snailY = Ground(10);
+    snailOnRock = (uint8_t)Random(3U);
+    snailTurn = 0;
+    rotKey = 0U;
+    snailNearRock = 0U;
     PlaceSnail(&snailASprite);
     jellyX = jellyGoal = 122;
     crabX = crabGoal = 60;
+    crabOnRock = 0U;
+    crabFall = 0U;
+    crabPace = snailPace = 0U;
     PlaceCrab(0U);
 
     for (i = 0U; i < MINI_FISH; ++i)
@@ -2124,16 +2404,7 @@ void Aquarium_Update(void)
     }
     Place(OBJ_JELLY, &jellySprite, jellyX, (int16_t)(12 + jellyY), COLOR_JELLY);
 
-    /* cua bo tren mat cat, chan doi nhip khi dang di */
-    if ((crabX == crabGoal) && (Random(40U) == 0U))
-    {
-        crabGoal = (int16_t)Random(TFT_WIDTH - 38U);
-    }
-    if (((frame % 3U) == 0U) && (crabX != crabGoal))        /* ~7 px/s */
-    {
-        crabX = (int16_t)(crabX + ((crabGoal > crabX) ? 1 : -1));
-        PlaceCrab((uint8_t)((crabX / 3) % 2 != 0));
-    }
+    MoveCrab();                 /* cua bo tren cat va da, thinh thoang nga */
 
     if (squeezed != 0U)
     {
@@ -2188,7 +2459,7 @@ void Aquarium_Render(void)
         /* dung yen thi khong ve lai */
         if ((n->sprite == o->sprite) && ((n->sprite == NULL) ||
             ((n->x == o->x) && (n->y == o->y) && (n->flip == o->flip) && (n->sway == o->sway) &&
-             (n->w == o->w) && (n->h == o->h) && (n->wave == o->wave) && (n->color == o->color) && (n->angle == o->angle))))
+             (n->w == o->w) && (n->h == o->h) && (n->wave == o->wave) && (n->color == o->color) && (n->angle == o->angle) && (n->vflip == o->vflip))))
         {
             continue;
         }
